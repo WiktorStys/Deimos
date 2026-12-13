@@ -28,7 +28,8 @@ lazy_static! {
 
         let mut scopes = Vec::new();
         for scope_tag in &globs.scopes {
-            let scope = ScopeSamplers::load(scope_tag.scope).unwrap_or_else(|_| {
+            let name = scope_tag.name.0.to_string();
+            let scope = ScopeSamplers::load(scope_tag.scope, &name).unwrap_or_else(|_| {
                 panic!(
                     "failed to load scope {} ({})",
                     scope_tag.name.0, scope_tag.scope
@@ -124,6 +125,7 @@ macro_rules! tfx_global_scopes {
                             asset_manager,
                             *scopes.get(stringify!($name))
                                 .expect(&format!("Scope {} does not exist", stringify!($name))),
+                            stringify!($name),
                         )
                         .expect(&format!("Failed to load scope {}", stringify!($name)))),
                     )*

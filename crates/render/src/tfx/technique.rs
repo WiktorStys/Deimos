@@ -16,7 +16,7 @@ use crate::{
     asset::AssetManager,
     gpu::{Gpu, command_list::CommandList, pipeline_cache::PipelineKey},
     renderer::globals::get_scope_samplers,
-    tfx::dynamic_core::{DynamicCore, ResolvedTextureSource},
+    tfx::dynamic_core::{DynamicCore, ResolvedTextureSource, opcode_diagnostics},
 };
 
 pub struct Technique {
@@ -48,6 +48,7 @@ impl Technique {
             &data,
             data.shader_vertex.clone(),
             ShaderStage::Vertex,
+            hash,
         )
         .context("while loading vertex stage")?;
 
@@ -65,6 +66,7 @@ impl Technique {
             &data,
             data.shader_pixel.clone(),
             ShaderStage::Pixel,
+            hash,
         )
         .context("while loading pixel stage")?;
 
@@ -223,6 +225,7 @@ impl TechniqueStage {
         technique_data: &STechnique,
         stage: STechniqueStage,
         shader_stage: ShaderStage,
+        technique_tag: TagHash,
     ) -> anyhow::Result<Self> {
         let resources = if let Ok(bytecode) =
             gpu.pipeline_cache.lock().get_or_load_bytecode(stage.shader)
@@ -233,7 +236,16 @@ impl TechniqueStage {
             vec![]
         };
 
-        let core = DynamicCore::new(asset_manager, stage.core, shader_stage)?;
+        let diagnostics = opcode_diagnostics(
+            technique_tag,
+            format!(
+                "technique {technique_tag} shader {shader_stage:?} ({})",
+                stage.shader
+            ),
+            shader_stage,
+            "STechnique(id=0x808031D8)",
+        )?;
+        let core = DynamicCore::new(asset_manager, stage.core, shader_stage, diagnostics)?;
 
         let mut has_manual_textures = false;
         for res in &resources {

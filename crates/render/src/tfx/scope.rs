@@ -14,7 +14,7 @@ use tiger_pkg::{TagHash, package_manager};
 use crate::{
     asset::AssetManager,
     gpu::command_list::CommandList,
-    tfx::dynamic_core::{DynamicCore, DynamicCoreResources},
+    tfx::dynamic_core::{DynamicCore, DynamicCoreResources, opcode_diagnostics},
 };
 
 pub struct Scope {
@@ -25,7 +25,11 @@ pub struct Scope {
 }
 
 impl Scope {
-    pub fn load(asset_manager: &Arc<AssetManager>, hash: TagHash) -> anyhow::Result<Self> {
+    pub fn load(
+        asset_manager: &Arc<AssetManager>,
+        hash: TagHash,
+        name: &str,
+    ) -> anyhow::Result<Self> {
         let data: SScope = package_manager()
             .read_tag_struct(hash)
             .context("Failed to read scope data")?;
@@ -35,12 +39,16 @@ impl Scope {
                 asset_manager,
                 data.stage_vertex.clone(),
                 ShaderStage::Vertex,
+                hash,
+                name,
             )
             .context("while loading vertex stage")?,
             stage_pixel: ScopeStage::new(
                 asset_manager,
                 data.stage_pixel.clone(),
                 ShaderStage::Pixel,
+                hash,
+                name,
             )
             .context("while loading pixel stage")?,
             data,
@@ -87,8 +95,16 @@ impl ScopeStage {
         asset_manager: &Arc<AssetManager>,
         stage: SScopeStage,
         shader_stage: ShaderStage,
+        scope_hash: TagHash,
+        scope_name: &str,
     ) -> anyhow::Result<Self> {
-        let core = DynamicCore::new(asset_manager, stage.core, shader_stage)?;
+        let diagnostics = opcode_diagnostics(
+            scope_hash,
+            format!("scope {scope_name} ({scope_hash})"),
+            shader_stage,
+            "SScope(id=0x808031DC,size=0x3B8)",
+        )?;
+        let core = DynamicCore::new(asset_manager, stage.core, shader_stage, diagnostics)?;
         Ok(Self {
             core: RwLock::new(core),
             visibility: shader_stage.shader_visibility(),
@@ -149,15 +165,20 @@ pub struct ScopeSamplers {
 }
 
 impl ScopeSamplers {
-    pub fn load(hash: TagHash) -> anyhow::Result<Self> {
+    pub fn load(hash: TagHash, name: &str) -> anyhow::Result<Self> {
         let data: SScope = package_manager()
             .read_tag_struct(hash)
             .context("Failed to read scope data")?;
 
         Ok(Self {
-            stage_vertex: ScopeStageSamplers::new(data.stage_vertex.clone(), ShaderStage::Vertex)
-                .context("while loading vertex stage")?,
-            stage_pixel: ScopeStageSamplers::new(data.stage_pixel, ShaderStage::Pixel)
+            stage_vertex: ScopeStageSamplers::new(
+                data.stage_vertex.clone(),
+                ShaderStage::Vertex,
+                hash,
+                name,
+            )
+            .context("while loading vertex stage")?,
+            stage_pixel: ScopeStageSamplers::new(data.stage_pixel, ShaderStage::Pixel, hash, name)
                 .context("while loading pixel stage")?,
         })
     }
@@ -182,8 +203,19 @@ pub struct ScopeStageSamplers {
 }
 
 impl ScopeStageSamplers {
-    pub fn new(stage: SScopeStage, shader_stage: ShaderStage) -> anyhow::Result<Self> {
-        let core = DynamicCoreResources::extract(&stage.core, shader_stage)?;
+    pub fn new(
+        stage: SScopeStage,
+        shader_stage: ShaderStage,
+        scope_hash: TagHash,
+        scope_name: &str,
+    ) -> anyhow::Result<Self> {
+        let diagnostics = opcode_diagnostics(
+            scope_hash,
+            format!("scope {scope_name} ({scope_hash})"),
+            shader_stage,
+            "SScope(id=0x808031DC,size=0x3B8)",
+        )?;
+        let core = DynamicCoreResources::extract(&stage.core, shader_stage, &diagnostics)?;
         Ok(Self {
             core,
             visibility: shader_stage.shader_visibility(),

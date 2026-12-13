@@ -9,7 +9,7 @@ use deimos_data::{
 use deimos_ecs::object::ObjectChannel;
 use glam::Vec4;
 use itertools::Itertools;
-use tiger_pkg::{TagHash, package_manager};
+use tiger_pkg::{TagHash, Version, package_manager};
 
 use crate::{
     asset::{AssetManager, Handle, texture::Texture},
@@ -19,7 +19,8 @@ use crate::{
             self,
             interpreter::InterpreterState,
             opcodes::{
-                ExpressionDataSource, Opcode, OpcodeIterator, get_data_access_from_bytecode,
+                ExpressionDataSource, Opcode, OpcodeDiagnosticContext, OpcodeIterator,
+                get_data_access_from_bytecode,
             },
         },
         externs::{ExternAccessorExt, TextureView},
@@ -32,6 +33,38 @@ pub enum ResolvedTextureSource {
         extern_index: ExternIndex,
         offset: u32,
     },
+}
+
+pub(crate) fn opcode_diagnostics(
+    source_tag: TagHash,
+    resource_id: String,
+    stage: ShaderStage,
+    container_schema: &str,
+) -> anyhow::Result<OpcodeDiagnosticContext> {
+    let manager = package_manager();
+    let entry = manager
+        .get_entry(source_tag)
+        .with_context(|| format!("Failed to get bytecode source tag metadata for {source_tag}"))?;
+
+    Ok(OpcodeDiagnosticContext {
+        resource_id,
+        stage,
+        format_metadata: format!(
+            "package_version={:?}, platform={:?}, package_endian={:?}, \
+             source_tag={source_tag}, tag_entry_reference=0x{:08X}, \
+             tag_file_type=0x{:02X}, tag_file_subtype=0x{:02X}, tag_file_size=0x{:X}, \
+             container_schema={container_schema}, \
+             bytecode_field=SDynamicCore.bytecode(offset=0x18), \
+             decoder_assumption=raw u8 opcodes beginning at byte offset 0 with no consumed header",
+            manager.version,
+            manager.platform,
+            manager.version.endian(),
+            entry.reference,
+            entry.file_type,
+            entry.file_subtype,
+            entry.file_size,
+        ),
+    })
 }
 
 /// Shared core for dynamic textures/samplers/constants used by scopes and techniques
@@ -59,6 +92,7 @@ impl DynamicCore {
         asset_manager: &Arc<AssetManager>,
         data: SDynamicCore,
         stage: ShaderStage,
+        diagnostics: OpcodeDiagnosticContext,
     ) -> anyhow::Result<Self> {
         let mut core = Self {
             stage,
@@ -71,7 +105,7 @@ impl DynamicCore {
             has_dynamic_textures: false,
         };
 
-        let mut resources = DynamicCoreResources::extract(&core.data, stage)?;
+        let mut resources = DynamicCoreResources::extract(&core.data, stage, &diagnostics)?;
         std::mem::swap(&mut resources.samplers, &mut core.samplers);
 
         for (slot, t) in resources.textures {
@@ -266,7 +300,11 @@ pub struct DynamicCoreResources {
 }
 
 impl DynamicCoreResources {
-    pub fn extract(core: &SDynamicCore, stage: ShaderStage) -> anyhow::Result<Self> {
+    pub fn extract(
+        core: &SDynamicCore,
+        stage: ShaderStage,
+        diagnostics: &OpcodeDiagnosticContext,
+    ) -> anyhow::Result<Self> {
         let mut res = Self {
             samplers: Vec::new(),
             textures: Vec::new(),
@@ -285,6 +323,7 @@ impl DynamicCoreResources {
             &core.samplers,
             &mut sampler_tags,
             &mut res.textures,
+            diagnostics,
         )?;
 
         for (slot, tag) in sampler_tags {
@@ -322,11 +361,12 @@ fn extract_textures_and_samplers(
     static_samplers: &[SSamplerReference],
     samplers: &mut Vec<(u32, TagHash)>,
     textures: &mut Vec<(u32, TextureSource)>,
+    diagnostics: &OpcodeDiagnosticContext,
 ) -> anyhow::Result<()> {
     let mut last_sampler = None;
     let mut last_texture = None;
 
-    let bytecode = OpcodeIterator::new(bytecode);
+    let bytecode = OpcodeIterator::new(bytecode).with_diagnostics(diagnostics.clone());
     for op in bytecode {
         let (op, ptr) = op?;
 

@@ -1,7 +1,7 @@
 use ahash::HashSet;
 use anyhow::Context;
 use bitflags::bitflags;
-use deimos_data::tfx::ExternIndex;
+use deimos_data::tfx::{ExternIndex, ShaderStage};
 use int_enum::IntEnum;
 use static_assertions::const_assert;
 
@@ -367,11 +367,30 @@ impl Opcode {
 pub struct OpcodeIterator<'a> {
     data: &'a [u8],
     position: usize,
+    diagnostics: Option<OpcodeDiagnosticContext>,
+    previous_opcode: Option<u8>,
+}
+
+#[derive(Clone)]
+pub struct OpcodeDiagnosticContext {
+    pub resource_id: String,
+    pub stage: ShaderStage,
+    pub format_metadata: String,
 }
 
 impl<'a> OpcodeIterator<'a> {
     pub const fn new(data: &'a [u8]) -> Self {
-        Self { data, position: 0 }
+        Self {
+            data,
+            position: 0,
+            diagnostics: None,
+            previous_opcode: None,
+        }
+    }
+
+    pub fn with_diagnostics(mut self, diagnostics: OpcodeDiagnosticContext) -> Self {
+        self.diagnostics = Some(diagnostics);
+        self
     }
 }
 
@@ -386,9 +405,49 @@ impl<'a> Iterator for OpcodeIterator<'a> {
         let byte = self.data[self.position];
         let opcode = match Opcode::try_from(byte) {
             Ok(op) => op,
-            Err(_) => return Some(Err(anyhow::anyhow!("Unknown opcode: 0x{:02X}", byte))),
+            Err(_) => {
+                if let Some(diagnostics) = &self.diagnostics {
+                    let window_start = self.position.saturating_sub(8);
+                    let window_end = self.position.saturating_add(9).min(self.data.len());
+                    let prefix_end = self.data.len().min(32);
+                    let bytecode_prefix = self.data[..prefix_end]
+                        .iter()
+                        .map(|byte| format!("{byte:02X}"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let surrounding_bytes = self.data[window_start..window_end]
+                        .iter()
+                        .map(|byte| format!("{byte:02X}"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let previous_opcode = self
+                        .previous_opcode
+                        .map(|opcode| format!("0x{opcode:02X}"))
+                        .unwrap_or_else(|| "none".to_string());
+
+                    tracing::error!(
+                        resource_id = %diagnostics.resource_id,
+                        stage = ?diagnostics.stage,
+                        byte_offset = self.position,
+                        bytecode_len = self.data.len(),
+                        opcode = %format!("0x{byte:02X}"),
+                        surrounding_offset = window_start,
+                        surrounding_bytes = %surrounding_bytes,
+                        bytecode_prefix_offset = 0,
+                        bytecode_prefix_len = prefix_end,
+                        bytecode_prefix_hex = %bytecode_prefix,
+                        parser_state = "opcode_boundary",
+                        previous_opcode = %previous_opcode,
+                        format_metadata = %diagnostics.format_metadata,
+                        "Rejected unknown expression opcode"
+                    );
+                }
+
+                return Some(Err(anyhow::anyhow!("Unknown opcode: 0x{:02X}", byte)));
+            }
         };
 
+        self.previous_opcode = Some(byte);
         let args_start = self.position + 1;
         let args_end = self.position + opcode.size();
         let size = opcode.size();
