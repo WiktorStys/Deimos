@@ -9,6 +9,8 @@ target/
 *.pdb
 *.exe
 *.dll
+!lib/D3D12Core.dll
+!lib/d3d12SDKLayers.dll
 *.lib
 *.exp
 *.so
