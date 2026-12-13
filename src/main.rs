@@ -24,6 +24,7 @@ mod cli;
 mod config;
 mod panic_hook;
 mod task;
+mod tfx_diagnostics;
 mod ui;
 mod updater;
 mod world;
@@ -91,6 +92,13 @@ fn main() -> anyhow::Result<()> {
     let args = AppArgs::parse();
 
     deimos_core::initialize_package_manager(args.gamedir.as_deref())?;
+
+    if args.diagnose_tfx_expressions {
+        let result = tfx_diagnostics::run(args.tfx_diagnostic_limit);
+        tiger_pkg::finalize_package_manager();
+        result?;
+        return Ok(());
+    }
 
     let sdl_context = Rc::new(sdl3::init().expect("Failed to initialize SDL"));
     let video_subsystem = sdl_context

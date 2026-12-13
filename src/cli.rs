@@ -18,6 +18,14 @@ pub struct AppArgs {
 
     #[arg(long)]
     pub open_pattern: Option<String>,
+
+    /// Scan TFX expression bytecode without starting the renderer
+    #[arg(long)]
+    pub diagnose_tfx_expressions: bool,
+
+    /// Maximum number of per-expression diagnostic rows
+    #[arg(long, default_value_t = 128)]
+    pub tfx_diagnostic_limit: usize,
 }
 
 pub const DEIMOS_VERSION: &str = env!("CARGO_PKG_VERSION");
