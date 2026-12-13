@@ -24,15 +24,6 @@ const REPRESENTATIVE_PREVIOUS_OPCODES: [Opcode; 3] = [
     Opcode::PushObjectChannelVector,
     Opcode::PushConstVec4,
 ];
-#[cfg(feature = "tfx-zero-boundary-prototype")]
-const EXPECTED_CRASH_BYTECODE: [u8; 76] = [
-    0x4C, 0x02, 0x1A, 0x55, 0x00, 0x4C, 0x02, 0x0E, 0x55, 0x04, 0x4C, 0x02, 0x12, 0x55, 0x08, 0x4A,
-    0x02, 0x00, 0x4A, 0x02, 0x01, 0x0C, 0x42, 0x00, 0x00, 0x4A, 0x02, 0x00, 0x4A, 0x02, 0x01, 0x0C,
-    0x04, 0x0D, 0x53, 0x0C, 0x4B, 0x02, 0x01, 0x53, 0x0D, 0x4B, 0x02, 0x02, 0x53, 0x0E, 0x4B, 0x02,
-    0x03, 0x53, 0x0F, 0x4C, 0x02, 0x0A, 0x55, 0x10, 0x4B, 0x02, 0x04, 0x53, 0x14, 0x4B, 0x02, 0x05,
-    0x53, 0x15, 0x4B, 0x02, 0x46, 0x53, 0x16, 0x4C, 0x02, 0x3E, 0x55, 0x17,
-];
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct InstructionSummary {
     offset: usize,
@@ -544,59 +535,6 @@ fn failure_follows_opcode(outcome: &DecodeOutcome, opcode: Opcode) -> bool {
             ..
         } if previous.opcode == opcode
     )
-}
-
-#[cfg(feature = "tfx-zero-boundary-prototype")]
-#[derive(Debug, PartialEq, Eq)]
-enum ZeroBoundaryPrototypeOutcome {
-    NotApplicable,
-    Rejected(&'static str),
-    Applied {
-        transformed_bytecode: Vec<u8>,
-        decoded_instruction_count: usize,
-    },
-}
-
-#[cfg(feature = "tfx-zero-boundary-prototype")]
-fn try_exact_crash_zero_boundary_prototype(
-    tag: u32,
-    stage: ShaderStage,
-    bytecode: &[u8],
-) -> ZeroBoundaryPrototypeOutcome {
-    if tag != ORIGINAL_CRASH_SCOPE_TAG || stage != ShaderStage::Vertex {
-        return ZeroBoundaryPrototypeOutcome::NotApplicable;
-    }
-    if bytecode.len() != EXPECTED_CRASH_BYTECODE.len() {
-        return ZeroBoundaryPrototypeOutcome::Rejected("unexpected bytecode length");
-    }
-    if bytecode != EXPECTED_CRASH_BYTECODE {
-        return ZeroBoundaryPrototypeOutcome::Rejected("bytecode signature mismatch");
-    }
-    if !matches!(
-        decode(bytecode).0,
-        DecodeOutcome::UnsupportedOpcode {
-            opcode: 0,
-            offset: 24,
-            ..
-        }
-    ) {
-        return ZeroBoundaryPrototypeOutcome::Rejected("strict failure did not match offset 24");
-    }
-
-    let mut transformed_bytecode = Vec::with_capacity(bytecode.len() - 1);
-    transformed_bytecode.extend_from_slice(&bytecode[..24]);
-    transformed_bytecode.extend_from_slice(&bytecode[25..]);
-
-    match decode(&transformed_bytecode) {
-        (DecodeOutcome::Decoded, patterns) => ZeroBoundaryPrototypeOutcome::Applied {
-            transformed_bytecode,
-            decoded_instruction_count: patterns.opcode_transitions.len()
-                + usize::from(patterns.first_opcode.is_some()),
-        },
-        _ => ZeroBoundaryPrototypeOutcome::Rejected(
-            "transformed copy did not structurally decode to the end",
-        ),
-    }
 }
 
 fn summarize_strict_parse(bytecode: &[u8]) -> StrictParseSummary {
@@ -1373,31 +1311,25 @@ pub fn run_focused_resources() -> anyhow::Result<()> {
         );
         report_original_crash_expression(&expression);
         #[cfg(feature = "tfx-zero-boundary-prototype")]
-        match try_exact_crash_zero_boundary_prototype(original_tag.0, stage, &expression.bytecode) {
-            ZeroBoundaryPrototypeOutcome::Applied {
-                transformed_bytecode,
-                decoded_instruction_count,
-            } => tracing::info!(
+        {
+            let runtime_bytecode = deimos_render::tfx::compatibility::runtime_bytecode(
+                original_tag,
+                stage,
+                &expression.bytecode,
+                &expression.resource_id,
+            );
+            let (outcome, patterns) = decode(runtime_bytecode.as_ref());
+            tracing::info!(
                 tag = %original_tag,
                 stage = ?stage,
-                original_bytecode_preserved =
-                    expression.bytecode.as_slice() == EXPECTED_CRASH_BYTECODE,
-                transformed_bytecode_len = transformed_bytecode.len(),
-                decoded_instruction_count,
+                prototype_applied = runtime_bytecode.as_ref() != expression.bytecode.as_slice(),
+                transformed_bytecode_len = runtime_bytecode.len(),
+                structurally_decoded = matches!(outcome, DecodeOutcome::Decoded),
+                decoded_instruction_count = patterns.opcode_transitions.len()
+                    + usize::from(patterns.first_opcode.is_some()),
                 semantic_validation = false,
-                "Isolated zero-boundary prototype structurally decoded the transformed copy"
-            ),
-            ZeroBoundaryPrototypeOutcome::Rejected(reason) => tracing::warn!(
-                tag = %original_tag,
-                stage = ?stage,
-                reason,
-                "Isolated zero-boundary prototype rejected the expression"
-            ),
-            ZeroBoundaryPrototypeOutcome::NotApplicable => tracing::warn!(
-                tag = %original_tag,
-                stage = ?stage,
-                "Isolated zero-boundary prototype unexpectedly did not match the target"
-            ),
+                "Runtime compatibility prototype diagnostic result"
+            );
         }
         original_found = true;
         break;
@@ -2436,18 +2368,20 @@ fn format_instruction(instruction: Option<&InstructionSummary>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
+
     use super::{
         CandidateParseOutcome, DecodeOutcome, RepresentativeFailureSamples, SemanticExpression,
         StrictParseSummary, ZeroMarkerExperiment, decode, failure_follows_opcode,
         parse_with_zero_marker, run_size_override_experiment, summarize_strict_parse,
         validate_semantics,
     };
-    #[cfg(feature = "tfx-zero-boundary-prototype")]
-    use super::{
-        EXPECTED_CRASH_BYTECODE, ZeroBoundaryPrototypeOutcome,
-        try_exact_crash_zero_boundary_prototype,
-    };
+    use deimos_data::tfx::ShaderStage;
+    use deimos_render::tfx::compatibility::{EXPECTED_CRASH_BYTECODE, runtime_bytecode};
     use deimos_render::tfx::expression_vm::opcodes::Opcode;
+    use tiger_pkg::TagHash;
+
+    const CRASH_SCOPE_TAG: TagHash = TagHash(0x80A9A034);
 
     fn semantic_expression(
         bytecode: &[u8],
@@ -2527,95 +2461,88 @@ mod tests {
 
     #[cfg(feature = "tfx-zero-boundary-prototype")]
     #[test]
-    fn zero_boundary_prototype_matches_only_the_exact_crash_resource() {
-        assert!(matches!(
-            try_exact_crash_zero_boundary_prototype(
-                0x80A9A034,
-                deimos_data::tfx::ShaderStage::Vertex,
-                &EXPECTED_CRASH_BYTECODE
-            ),
-            ZeroBoundaryPrototypeOutcome::Applied { .. }
-        ));
-        assert_eq!(
-            try_exact_crash_zero_boundary_prototype(
-                0x80A9A035,
-                deimos_data::tfx::ShaderStage::Vertex,
-                &EXPECTED_CRASH_BYTECODE
-            ),
-            ZeroBoundaryPrototypeOutcome::NotApplicable
-        );
-        assert_eq!(
-            try_exact_crash_zero_boundary_prototype(
-                0x80A9A034,
-                deimos_data::tfx::ShaderStage::Pixel,
-                &EXPECTED_CRASH_BYTECODE
-            ),
-            ZeroBoundaryPrototypeOutcome::NotApplicable
-        );
-    }
-
-    #[cfg(feature = "tfx-zero-boundary-prototype")]
-    #[test]
-    fn zero_boundary_prototype_rejects_unexpected_bytecode() {
-        let mut unexpected = EXPECTED_CRASH_BYTECODE;
-        unexpected[0] ^= 0x01;
-
-        assert_eq!(
-            try_exact_crash_zero_boundary_prototype(
-                0x80A9A034,
-                deimos_data::tfx::ShaderStage::Vertex,
-                &unexpected
-            ),
-            ZeroBoundaryPrototypeOutcome::Rejected("bytecode signature mismatch")
-        );
-        assert_eq!(
-            try_exact_crash_zero_boundary_prototype(
-                0x80A9A034,
-                deimos_data::tfx::ShaderStage::Vertex,
-                &EXPECTED_CRASH_BYTECODE[..75]
-            ),
-            ZeroBoundaryPrototypeOutcome::Rejected("unexpected bytecode length")
-        );
-    }
-
-    #[cfg(feature = "tfx-zero-boundary-prototype")]
-    #[test]
-    fn zero_boundary_prototype_has_no_effect_on_other_resources() {
-        let original = EXPECTED_CRASH_BYTECODE;
-        let input = original;
-
-        let result = try_exact_crash_zero_boundary_prototype(
-            0x80A9A035,
-            deimos_data::tfx::ShaderStage::Vertex,
-            &input,
-        );
-
-        assert_eq!(result, ZeroBoundaryPrototypeOutcome::NotApplicable);
-        assert_eq!(input, original);
-    }
-
-    #[cfg(feature = "tfx-zero-boundary-prototype")]
-    #[test]
-    fn zero_boundary_prototype_decodes_only_a_transformed_copy() {
-        let original = EXPECTED_CRASH_BYTECODE;
-        let (transformed, decoded_instruction_count) = match try_exact_crash_zero_boundary_prototype(
-            0x80A9A034,
-            deimos_data::tfx::ShaderStage::Vertex,
+    fn runtime_prototype_requires_exact_signature_and_preserves_input() {
+        let original = EXPECTED_CRASH_BYTECODE.to_vec();
+        let transformed = runtime_bytecode(
+            CRASH_SCOPE_TAG,
+            ShaderStage::Vertex,
             &original,
-        ) {
-            ZeroBoundaryPrototypeOutcome::Applied {
-                transformed_bytecode,
-                decoded_instruction_count,
-            } => (transformed_bytecode, decoded_instruction_count),
-            outcome => panic!("expected structural prototype success, got {outcome:?}"),
-        };
+            "crash scope",
+        );
 
-        let expected_transformed = [&original[..24], &original[25..]].concat();
-        assert_eq!(transformed, expected_transformed);
+        assert!(matches!(&transformed, Cow::Owned(_)));
+        assert_eq!(
+            transformed.as_ref(),
+            [&original[..24], &original[25..]].concat().as_slice()
+        );
         assert_eq!(transformed.len(), 75);
-        assert_eq!(decoded_instruction_count, 32);
-        assert!(matches!(decode(&transformed).0, DecodeOutcome::Decoded));
+
+        let (outcome, patterns) = decode(transformed.as_ref());
+        assert!(matches!(outcome, DecodeOutcome::Decoded));
+        assert_eq!(
+            patterns.opcode_transitions.len() + usize::from(patterns.first_opcode.is_some()),
+            32
+        );
         assert_eq!(original, EXPECTED_CRASH_BYTECODE);
+    }
+
+    #[cfg(feature = "tfx-zero-boundary-prototype")]
+    #[test]
+    fn runtime_prototype_rejects_wrong_tag() {
+        assert_runtime_bytecode_unchanged(
+            TagHash(0x80A9A035),
+            ShaderStage::Vertex,
+            EXPECTED_CRASH_BYTECODE,
+        );
+    }
+
+    #[cfg(feature = "tfx-zero-boundary-prototype")]
+    #[test]
+    fn runtime_prototype_rejects_wrong_stage() {
+        assert_runtime_bytecode_unchanged(
+            CRASH_SCOPE_TAG,
+            ShaderStage::Pixel,
+            EXPECTED_CRASH_BYTECODE,
+        );
+    }
+
+    #[cfg(feature = "tfx-zero-boundary-prototype")]
+    #[test]
+    fn runtime_prototype_rejects_wrong_bytecode_length() {
+        assert_runtime_bytecode_unchanged(
+            CRASH_SCOPE_TAG,
+            ShaderStage::Vertex,
+            &EXPECTED_CRASH_BYTECODE[..75],
+        );
+    }
+
+    #[cfg(feature = "tfx-zero-boundary-prototype")]
+    #[test]
+    fn runtime_prototype_rejects_modified_signature() {
+        let mut modified = EXPECTED_CRASH_BYTECODE.to_vec();
+        modified[0] ^= 0x01;
+        assert_runtime_bytecode_unchanged(CRASH_SCOPE_TAG, ShaderStage::Vertex, &modified);
+    }
+
+    #[cfg(not(feature = "tfx-zero-boundary-prototype"))]
+    #[test]
+    fn runtime_prototype_is_disabled_without_feature() {
+        assert_runtime_bytecode_unchanged(
+            CRASH_SCOPE_TAG,
+            ShaderStage::Vertex,
+            EXPECTED_CRASH_BYTECODE,
+        );
+    }
+
+    fn assert_runtime_bytecode_unchanged(tag: TagHash, stage: ShaderStage, bytecode: &[u8]) {
+        let original = bytecode.to_vec();
+        let strict_before = summarize_strict_parse(bytecode);
+        let result = runtime_bytecode(tag, stage, bytecode, "test resource");
+
+        assert!(matches!(&result, Cow::Borrowed(_)));
+        assert_eq!(result.as_ref(), original);
+        assert_eq!(bytecode, original);
+        assert_eq!(summarize_strict_parse(result.as_ref()), strict_before);
     }
 
     #[test]

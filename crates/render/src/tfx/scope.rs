@@ -104,7 +104,13 @@ impl ScopeStage {
             shader_stage,
             "SScope(id=0x808031DC,size=0x3B8)",
         )?;
-        let core = DynamicCore::new(asset_manager, stage.core, shader_stage, diagnostics)?;
+        let core = DynamicCore::new(
+            asset_manager,
+            stage.core,
+            shader_stage,
+            scope_hash,
+            diagnostics,
+        )?;
         Ok(Self {
             core: RwLock::new(core),
             visibility: shader_stage.shader_visibility(),
@@ -215,7 +221,18 @@ impl ScopeStageSamplers {
             shader_stage,
             "SScope(id=0x808031DC,size=0x3B8)",
         )?;
-        let core = DynamicCoreResources::extract(&stage.core, shader_stage, &diagnostics)?;
+        let runtime_bytecode = crate::tfx::compatibility::runtime_bytecode(
+            scope_hash,
+            shader_stage,
+            &stage.core.bytecode,
+            &diagnostics.resource_id,
+        );
+        let core = DynamicCoreResources::extract(
+            &stage.core,
+            runtime_bytecode.as_ref(),
+            shader_stage,
+            &diagnostics,
+        )?;
         Ok(Self {
             core,
             visibility: shader_stage.shader_visibility(),

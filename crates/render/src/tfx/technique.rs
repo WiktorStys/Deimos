@@ -245,7 +245,13 @@ impl TechniqueStage {
             shader_stage,
             "STechnique(id=0x808031D8)",
         )?;
-        let core = DynamicCore::new(asset_manager, stage.core, shader_stage, diagnostics)?;
+        let core = DynamicCore::new(
+            asset_manager,
+            stage.core,
+            shader_stage,
+            technique_tag,
+            diagnostics,
+        )?;
 
         let mut has_manual_textures = false;
         for res in &resources {

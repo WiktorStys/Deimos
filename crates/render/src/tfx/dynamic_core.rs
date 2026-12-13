@@ -15,6 +15,7 @@ use crate::{
     asset::{AssetManager, Handle, texture::Texture},
     gpu::command_list::CommandList,
     tfx::{
+        compatibility::runtime_bytecode,
         expression_vm::{
             self,
             interpreter::InterpreterState,
@@ -76,6 +77,7 @@ pub struct DynamicCore {
     pub stage: ShaderStage,
 
     data: SDynamicCore,
+    bytecode: Vec<u8>,
 
     pub samplers: Vec<d3d12::StaticSamplerDesc>,
     pub textures: Vec<(u32, ResolvedTextureSource)>,
@@ -92,11 +94,13 @@ impl DynamicCore {
         asset_manager: &Arc<AssetManager>,
         data: SDynamicCore,
         stage: ShaderStage,
+        source_tag: TagHash,
         diagnostics: OpcodeDiagnosticContext,
     ) -> anyhow::Result<Self> {
         let mut core = Self {
             stage,
             data,
+            bytecode: Vec::new(),
             samplers: Vec::new(),
             textures: Vec::new(),
             initial_constants: Vec::new(),
@@ -104,8 +108,19 @@ impl DynamicCore {
             data_sources: ExpressionDataSource::empty(),
             has_dynamic_textures: false,
         };
+        let runtime_bytecode = runtime_bytecode(
+            source_tag,
+            stage,
+            &core.data.bytecode,
+            &diagnostics.resource_id,
+        );
 
-        let mut resources = DynamicCoreResources::extract(&core.data, stage, &diagnostics)?;
+        let mut resources = DynamicCoreResources::extract(
+            &core.data,
+            runtime_bytecode.as_ref(),
+            stage,
+            &diagnostics,
+        )?;
         std::mem::swap(&mut resources.samplers, &mut core.samplers);
 
         for (slot, t) in resources.textures {
@@ -131,10 +146,10 @@ impl DynamicCore {
             }
         }
 
-        core.data.bytecode =
-            filter_bytecode_assignments(&core.data.bytecode).context("filtering bytecode")?;
+        core.bytecode =
+            filter_bytecode_assignments(runtime_bytecode.as_ref()).context("filtering bytecode")?;
 
-        core.data_sources = get_data_access_from_bytecode(&core.data.bytecode)
+        core.data_sources = get_data_access_from_bytecode(&core.bytecode)
             .context("getting data access from bytecode")?;
 
         core.initial_constants = if core.data.constant_buffer.is_some() {
@@ -178,8 +193,7 @@ impl DynamicCore {
 
             let out = bytemuck::cast_slice_mut(buffer.as_mut_slice());
             out.copy_from_slice(&self.initial_constants);
-            let mut interpreter =
-                InterpreterState::new(&self.data.bytecode).with_externs(&cmd.externs);
+            let mut interpreter = InterpreterState::new(&self.bytecode).with_externs(&cmd.externs);
             if let Some(object_channels) = object_channels {
                 interpreter = interpreter.with_object_channels(object_channels);
             }
@@ -187,7 +201,7 @@ impl DynamicCore {
             if let Err(e) = interpreter.evaluate(&self.data.bytecode_constants, out) {
                 error!("Failed to evaluate expression bytecode: {:?}", e);
 
-                let bytecode_listing = match expression_vm::disassemble(&self.data.bytecode) {
+                let bytecode_listing = match expression_vm::disassemble(&self.bytecode) {
                     Ok(ops) => ops.into_iter().map(|v| format!("    {v}")).join("\n"),
                     Err(e) => {
                         format!("Failed to disassemble bytecode: {e:?}")
@@ -195,11 +209,10 @@ impl DynamicCore {
                 };
                 debug!("Bytecode:\n{}", bytecode_listing);
 
-                if interpreter.ip < self.data.bytecode.len() {
+                if interpreter.ip < self.bytecode.len() {
                     // Patch the bytecode to disable the expression
                     unsafe {
-                        self.data
-                            .bytecode
+                        self.bytecode
                             .as_ptr()
                             .add(interpreter.ip)
                             .cast_mut()
@@ -302,6 +315,7 @@ pub struct DynamicCoreResources {
 impl DynamicCoreResources {
     pub fn extract(
         core: &SDynamicCore,
+        bytecode: &[u8],
         stage: ShaderStage,
         diagnostics: &OpcodeDiagnosticContext,
     ) -> anyhow::Result<Self> {
@@ -319,7 +333,7 @@ impl DynamicCoreResources {
         let mut sampler_tags = Vec::new();
 
         extract_textures_and_samplers(
-            &core.bytecode,
+            bytecode,
             &core.samplers,
             &mut sampler_tags,
             &mut res.textures,
