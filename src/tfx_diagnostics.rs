@@ -75,6 +75,157 @@ struct ExpressionReport {
     patterns: DecodePatterns,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum CandidateParseOutcome {
+    Decoded,
+    UnsupportedOpcode { opcode: u8, offset: usize },
+    TruncatedInstruction { offset: usize },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CandidateParseResult {
+    outcome: CandidateParseOutcome,
+    overridden_instructions: usize,
+    required_instruction_overridden: bool,
+    zero_extra_bytes: usize,
+    nonzero_extra_bytes: usize,
+    missing_extra_bytes: usize,
+    valid_operand_references: usize,
+    invalid_operand_references: usize,
+    unchecked_operand_references: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SizeOverrideExperiment {
+    opcode: Opcode,
+    operand_reference_valid: Option<bool>,
+    local_boundary: CandidateParseResult,
+    family_wide: CandidateParseResult,
+}
+
+#[derive(Default)]
+struct CandidateTrialTotals {
+    structurally_decoded: usize,
+    decoded_tags: BTreeSet<u32>,
+    unknown_opcodes: BTreeMap<u8, usize>,
+    failure_offsets: BTreeMap<usize, usize>,
+    truncated: usize,
+    decoded_without_required_override: usize,
+    overridden_instructions: usize,
+    zero_extra_bytes: usize,
+    nonzero_extra_bytes: usize,
+    missing_extra_bytes: usize,
+    valid_operand_references: usize,
+    invalid_operand_references: usize,
+    unchecked_operand_references: usize,
+}
+
+struct OpcodeBoundaryTotals {
+    opcode: Opcode,
+    targeted_streams: usize,
+    valid_operand_references: usize,
+    invalid_operand_references: usize,
+    unchecked_operand_references: usize,
+    local_boundary: CandidateTrialTotals,
+    family_wide: CandidateTrialTotals,
+}
+
+#[derive(Default)]
+struct BoundaryExperimentTotals {
+    by_opcode: BTreeMap<u8, OpcodeBoundaryTotals>,
+}
+
+impl OpcodeBoundaryTotals {
+    fn new(opcode: Opcode) -> Self {
+        Self {
+            opcode,
+            targeted_streams: 0,
+            valid_operand_references: 0,
+            invalid_operand_references: 0,
+            unchecked_operand_references: 0,
+            local_boundary: CandidateTrialTotals::default(),
+            family_wide: CandidateTrialTotals::default(),
+        }
+    }
+
+    fn record(&mut self, experiment: SizeOverrideExperiment, tag: TagHash) {
+        self.targeted_streams += 1;
+        match experiment.operand_reference_valid {
+            Some(true) => self.valid_operand_references += 1,
+            Some(false) => self.invalid_operand_references += 1,
+            None => self.unchecked_operand_references += 1,
+        }
+        self.local_boundary.record(experiment.local_boundary, tag);
+        self.family_wide.record(experiment.family_wide, tag);
+    }
+}
+
+impl CandidateTrialTotals {
+    fn record(&mut self, result: CandidateParseResult, tag: TagHash) {
+        self.overridden_instructions += result.overridden_instructions;
+        self.zero_extra_bytes += result.zero_extra_bytes;
+        self.nonzero_extra_bytes += result.nonzero_extra_bytes;
+        self.missing_extra_bytes += result.missing_extra_bytes;
+        self.valid_operand_references += result.valid_operand_references;
+        self.invalid_operand_references += result.invalid_operand_references;
+        self.unchecked_operand_references += result.unchecked_operand_references;
+        match result.outcome {
+            CandidateParseOutcome::Decoded if result.required_instruction_overridden => {
+                self.structurally_decoded += 1;
+                self.decoded_tags.insert(tag.0);
+            }
+            CandidateParseOutcome::Decoded => {
+                self.decoded_without_required_override += 1;
+            }
+            CandidateParseOutcome::UnsupportedOpcode { opcode, offset } => {
+                *self.unknown_opcodes.entry(opcode).or_default() += 1;
+                *self.failure_offsets.entry(offset).or_default() += 1;
+            }
+            CandidateParseOutcome::TruncatedInstruction { offset } => {
+                self.truncated += 1;
+                *self.failure_offsets.entry(offset).or_default() += 1;
+            }
+        }
+    }
+}
+
+impl BoundaryExperimentTotals {
+    fn record(&mut self, experiment: SizeOverrideExperiment, tag: TagHash) {
+        self.by_opcode
+            .entry(experiment.opcode as u8)
+            .or_insert_with(|| OpcodeBoundaryTotals::new(experiment.opcode))
+            .record(experiment, tag);
+    }
+
+    fn report(&self) {
+        for opcode in [
+            Opcode::PushSamplerState,
+            Opcode::PushObjectChannelVector,
+            Opcode::PushConstVec4,
+        ] {
+            let Some(totals) = self.by_opcode.get(&(opcode as u8)) else {
+                continue;
+            };
+            tracing::info!(
+                opcode = ?totals.opcode,
+                baseline_zero_failure_streams = totals.targeted_streams,
+                valid_existing_operand_references = totals.valid_operand_references,
+                invalid_existing_operand_references = totals.invalid_operand_references,
+                unchecked_operand_references = totals.unchecked_operand_references,
+                local_plus_one = %format_candidate_trial(
+                    &totals.local_boundary,
+                    totals.targeted_streams
+                ),
+                family_wide_plus_one = %format_candidate_trial(
+                    &totals.family_wide,
+                    totals.targeted_streams
+                ),
+                "Isolated TFX operand-size experiment"
+            );
+        }
+    }
+}
+
 pub fn run(detail_limit: usize) -> anyhow::Result<()> {
     ensure!(
         detail_limit > 0,
@@ -88,6 +239,7 @@ pub fn run(detail_limit: usize) -> anyhow::Result<()> {
     technique_tags.sort_by_key(|(tag, _)| tag.0);
 
     let mut reports = Vec::new();
+    let mut boundary_experiments = BoundaryExperimentTotals::default();
     let mut parse_errors = Vec::new();
     let mut parse_error_count = 0usize;
     let mut empty_stages = 0usize;
@@ -112,12 +264,18 @@ pub fn run(detail_limit: usize) -> anyhow::Result<()> {
                 continue;
             }
 
-            reports.push(analyze_expression(
+            let (report, experiment) = analyze_expression(
                 format!("scope={scope_name} tag={tag}"),
                 *tag,
                 stage,
                 bytecode,
-            ));
+                stage_data.core.bytecode_constants.len(),
+                stage_data.core.samplers.len(),
+            );
+            if let Some(experiment) = experiment {
+                boundary_experiments.record(experiment, *tag);
+            }
+            reports.push(report);
         }
     }
 
@@ -143,7 +301,7 @@ pub fn run(detail_limit: usize) -> anyhow::Result<()> {
                 continue;
             }
 
-            reports.push(analyze_expression(
+            let (report, experiment) = analyze_expression(
                 format!(
                     "technique={technique_name} tag={tag} shader={}",
                     stage_data.shader
@@ -151,7 +309,13 @@ pub fn run(detail_limit: usize) -> anyhow::Result<()> {
                 *tag,
                 stage,
                 bytecode,
-            ));
+                stage_data.core.bytecode_constants.len(),
+                stage_data.core.samplers.len(),
+            );
+            if let Some(experiment) = experiment {
+                boundary_experiments.record(experiment, *tag);
+            }
+            reports.push(report);
         }
     }
 
@@ -163,6 +327,7 @@ pub fn run(detail_limit: usize) -> anyhow::Result<()> {
         parse_error_count,
         &parse_errors,
         detail_limit,
+        &boundary_experiments,
         manager.version,
         manager.platform,
     );
@@ -182,16 +347,230 @@ fn analyze_expression(
     tag: TagHash,
     stage: ShaderStage,
     bytecode: &[u8],
-) -> ExpressionReport {
+    constant_count: usize,
+    sampler_count: usize,
+) -> (ExpressionReport, Option<SizeOverrideExperiment>) {
     let (outcome, patterns) = decode(bytecode);
-    ExpressionReport {
-        resource_id,
-        tag,
-        stage,
-        bytecode_len: bytecode.len(),
-        outcome,
-        patterns,
+    let experiment =
+        run_size_override_experiment(bytecode, &outcome, constant_count, sampler_count);
+    (
+        ExpressionReport {
+            resource_id,
+            tag,
+            stage,
+            bytecode_len: bytecode.len(),
+            outcome,
+            patterns,
+        },
+        experiment,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum BoundaryOverride {
+    AtOffset(usize),
+    FamilyWide,
+}
+
+fn run_size_override_experiment(
+    bytecode: &[u8],
+    outcome: &DecodeOutcome,
+    constant_count: usize,
+    sampler_count: usize,
+) -> Option<SizeOverrideExperiment> {
+    let DecodeOutcome::UnsupportedOpcode {
+        opcode: 0,
+        offset,
+        previous: Some(previous),
+        ..
+    } = outcome
+    else {
+        return None;
+    };
+
+    if !matches!(
+        previous.opcode,
+        Opcode::PushSamplerState | Opcode::PushObjectChannelVector | Opcode::PushConstVec4
+    ) || previous.offset.checked_add(previous.opcode.size()) != Some(*offset)
+    {
+        return None;
     }
+
+    let operand_reference_valid = validate_operand_reference(
+        previous.opcode,
+        bytecode,
+        previous.offset,
+        constant_count,
+        sampler_count,
+    );
+
+    let target_occurrence =
+        count_target_occurrences_before(bytecode, previous.opcode, previous.offset)?;
+    Some(SizeOverrideExperiment {
+        opcode: previous.opcode,
+        operand_reference_valid,
+        local_boundary: parse_with_extra_operand(
+            bytecode,
+            previous.opcode,
+            BoundaryOverride::AtOffset(previous.offset),
+            target_occurrence,
+            constant_count,
+            sampler_count,
+        ),
+        family_wide: parse_with_extra_operand(
+            bytecode,
+            previous.opcode,
+            BoundaryOverride::FamilyWide,
+            target_occurrence,
+            constant_count,
+            sampler_count,
+        ),
+    })
+}
+
+fn parse_with_extra_operand(
+    bytecode: &[u8],
+    target: Opcode,
+    boundary_override: BoundaryOverride,
+    required_occurrence: usize,
+    constant_count: usize,
+    sampler_count: usize,
+) -> CandidateParseResult {
+    let mut result = CandidateParseResult {
+        outcome: CandidateParseOutcome::Decoded,
+        overridden_instructions: 0,
+        required_instruction_overridden: false,
+        zero_extra_bytes: 0,
+        nonzero_extra_bytes: 0,
+        missing_extra_bytes: 0,
+        valid_operand_references: 0,
+        invalid_operand_references: 0,
+        unchecked_operand_references: 0,
+    };
+    let mut offset = 0usize;
+    let mut target_occurrence = 0usize;
+
+    while offset < bytecode.len() {
+        let opcode_byte = bytecode[offset];
+        let Ok(opcode) = Opcode::try_from(opcode_byte) else {
+            result.outcome = CandidateParseOutcome::UnsupportedOpcode {
+                opcode: opcode_byte,
+                offset,
+            };
+            return result;
+        };
+
+        let base_size = opcode.size();
+        let current_target_occurrence = if opcode == target {
+            let occurrence = target_occurrence;
+            target_occurrence += 1;
+            Some(occurrence)
+        } else {
+            None
+        };
+        let override_this_instruction = opcode == target
+            && match boundary_override {
+                BoundaryOverride::AtOffset(target_offset) => offset == target_offset,
+                BoundaryOverride::FamilyWide => true,
+            };
+        let instruction_size = if override_this_instruction {
+            result.overridden_instructions += 1;
+            if matches!(boundary_override, BoundaryOverride::AtOffset(target_offset) if offset == target_offset)
+                || current_target_occurrence == Some(required_occurrence)
+            {
+                result.required_instruction_overridden = true;
+            }
+            match validate_operand_reference(
+                opcode,
+                bytecode,
+                offset,
+                constant_count,
+                sampler_count,
+            ) {
+                Some(true) => result.valid_operand_references += 1,
+                Some(false) => result.invalid_operand_references += 1,
+                None => result.unchecked_operand_references += 1,
+            }
+            match bytecode.get(offset + base_size) {
+                Some(0) => result.zero_extra_bytes += 1,
+                Some(_) => result.nonzero_extra_bytes += 1,
+                None => result.missing_extra_bytes += 1,
+            }
+            base_size + 1
+        } else {
+            base_size
+        };
+
+        let available_size = bytecode.len() - offset;
+        if instruction_size > available_size {
+            result.outcome = CandidateParseOutcome::TruncatedInstruction { offset };
+            return result;
+        }
+        offset += instruction_size;
+    }
+
+    result
+}
+
+fn count_target_occurrences_before(
+    bytecode: &[u8],
+    target: Opcode,
+    target_offset: usize,
+) -> Option<usize> {
+    let mut offset = 0usize;
+    let mut occurrences = 0usize;
+    while offset < target_offset {
+        let opcode = Opcode::try_from(*bytecode.get(offset)?).ok()?;
+        if opcode == target {
+            occurrences += 1;
+        }
+        offset += opcode.size();
+    }
+    (offset == target_offset).then_some(occurrences)
+}
+
+fn validate_operand_reference(
+    opcode: Opcode,
+    bytecode: &[u8],
+    offset: usize,
+    constant_count: usize,
+    sampler_count: usize,
+) -> Option<bool> {
+    match opcode {
+        Opcode::PushSamplerState => bytecode
+            .get(offset + 1)
+            .map(|index| usize::from(*index) < sampler_count),
+        Opcode::PushConstVec4 => bytecode
+            .get(offset + 1)
+            .map(|index| *index < constant_count as u8),
+        Opcode::PushObjectChannelVector => None,
+        _ => None,
+    }
+}
+
+fn format_candidate_trial(totals: &CandidateTrialTotals, targeted_streams: usize) -> String {
+    format!(
+        "structurally_decoded={}/{}, contradicting_streams={}, decoded_tags={}, decoded_without_target_adjustment={}, later_unknown_opcodes={}, truncated={}, failure_offsets={}, overridden_instructions={}, extra_bytes_zero/nonzero/missing={}/{}/{}, adjusted_operand_references_valid/invalid/unchecked={}/{}/{}",
+        totals.structurally_decoded,
+        targeted_streams,
+        targeted_streams.saturating_sub(totals.structurally_decoded),
+        totals.decoded_tags.len(),
+        totals.decoded_without_required_override,
+        format_frequencies(
+            &totals.unknown_opcodes,
+            MAX_STAT_ROWS,
+            |opcode| opcode_name(*opcode)
+        ),
+        totals.truncated,
+        format_frequencies(&totals.failure_offsets, 8, |offset| offset.to_string()),
+        totals.overridden_instructions,
+        totals.zero_extra_bytes,
+        totals.nonzero_extra_bytes,
+        totals.missing_extra_bytes,
+        totals.valid_operand_references,
+        totals.invalid_operand_references,
+        totals.unchecked_operand_references,
+    )
 }
 
 fn decode(bytecode: &[u8]) -> (DecodeOutcome, DecodePatterns) {
@@ -321,6 +700,7 @@ fn report_results(
     parse_error_count: usize,
     parse_errors: &[String],
     detail_limit: usize,
+    boundary_experiments: &BoundaryExperimentTotals,
     version: tiger_pkg::GameVersion,
     platform: tiger_pkg::PackagePlatform,
 ) {
@@ -369,6 +749,7 @@ fn report_results(
     );
 
     report_zero_opcode_analysis(reports);
+    boundary_experiments.report();
     report_focus_patterns(reports, true);
     report_focus_patterns(reports, false);
 
@@ -861,7 +1242,7 @@ fn format_instruction(instruction: Option<&InstructionSummary>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{DecodeOutcome, decode};
+    use super::{CandidateParseOutcome, DecodeOutcome, decode, run_size_override_experiment};
     use deimos_render::tfx::expression_vm::opcodes::Opcode;
 
     #[test]
@@ -901,5 +1282,59 @@ mod tests {
             patterns.zero_operand_instructions,
             [Opcode::PushConstVec4 as u8]
         );
+    }
+
+    #[test]
+    fn isolated_extra_operand_candidates_recover_three_family_fixtures() {
+        let fixtures = [
+            (
+                &[0x61, 0x00, 0x00, 0x5A, 0x01][..],
+                0,
+                1,
+                Opcode::PushSamplerState,
+                Some(true),
+            ),
+            (
+                &[0x62, 0x01, 0x02, 0x03, 0x04, 0x00, 0x0F][..],
+                0,
+                0,
+                Opcode::PushObjectChannelVector,
+                None,
+            ),
+            (
+                &[0x42, 0x00, 0x00, 0x0F][..],
+                1,
+                0,
+                Opcode::PushConstVec4,
+                Some(true),
+            ),
+        ];
+
+        for (bytecode, constants, samplers, expected_opcode, expected_reference_validity) in
+            fixtures
+        {
+            let (outcome, _) = decode(bytecode);
+            assert!(matches!(
+                outcome,
+                DecodeOutcome::UnsupportedOpcode { opcode: 0, .. }
+            ));
+
+            let experiment = run_size_override_experiment(bytecode, &outcome, constants, samplers)
+                .expect("the failed instruction should be a selected opcode family");
+            assert_eq!(experiment.opcode, expected_opcode);
+            assert_eq!(
+                experiment.operand_reference_valid,
+                expected_reference_validity
+            );
+            assert!(matches!(
+                experiment.local_boundary.outcome,
+                CandidateParseOutcome::Decoded
+            ));
+            assert!(matches!(
+                experiment.family_wide.outcome,
+                CandidateParseOutcome::Decoded
+            ));
+            assert_eq!(experiment.local_boundary.zero_extra_bytes, 1);
+        }
     }
 }
