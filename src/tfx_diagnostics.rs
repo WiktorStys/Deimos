@@ -12,6 +12,11 @@ const BYTE_WINDOW_RADIUS: usize = 8;
 const MAX_PARSE_ERROR_SAMPLES: usize = 8;
 const MAX_FOCUS_TRANSITIONS: usize = 12;
 const MAX_STAT_ROWS: usize = 20;
+const REPRESENTATIVE_PREVIOUS_OPCODES: [Opcode; 3] = [
+    Opcode::PushSamplerState,
+    Opcode::PushObjectChannelVector,
+    Opcode::PushConstVec4,
+];
 
 #[derive(Clone, Debug)]
 struct InstructionSummary {
@@ -73,6 +78,32 @@ struct ExpressionReport {
     bytecode_len: usize,
     outcome: DecodeOutcome,
     patterns: DecodePatterns,
+}
+
+#[derive(Default)]
+struct RepresentativeFailureSamples {
+    by_opcode: BTreeMap<u8, RepresentativeFailureSample>,
+}
+
+struct RepresentativeFailureSample {
+    resource_id: String,
+    tag: String,
+    stage: String,
+    bytecode_len: usize,
+    failure_offset: usize,
+    previous: InstructionSummary,
+    preceding_bytes: Vec<u8>,
+    following_bytes: Vec<u8>,
+    bytecode_prefix: Vec<u8>,
+    operand_metadata: RelevantOperandMetadata,
+}
+
+struct RelevantOperandMetadata {
+    bytes: Vec<u8>,
+    constant_count: Option<usize>,
+    sampler_count: Option<usize>,
+    reference_index: Option<u8>,
+    reference_valid: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -226,6 +257,121 @@ impl BoundaryExperimentTotals {
     }
 }
 
+impl RepresentativeFailureSamples {
+    fn capture(
+        &mut self,
+        resource_id: &str,
+        tag: &str,
+        stage: &str,
+        bytecode: &[u8],
+        outcome: &DecodeOutcome,
+        constant_count: usize,
+        sampler_count: usize,
+    ) {
+        let DecodeOutcome::UnsupportedOpcode {
+            opcode: 0,
+            offset,
+            previous: Some(previous),
+            ..
+        } = outcome
+        else {
+            return;
+        };
+
+        if !REPRESENTATIVE_PREVIOUS_OPCODES.contains(&previous.opcode) || *offset >= bytecode.len()
+        {
+            return;
+        }
+
+        let opcode_byte = previous.opcode as u8;
+        if self.by_opcode.contains_key(&opcode_byte) {
+            return;
+        }
+
+        let preceding_start = offset.saturating_sub(16);
+        let following_start = offset.saturating_add(1).min(bytecode.len());
+        let following_end = following_start.saturating_add(16).min(bytecode.len());
+        let previous_end = previous
+            .offset
+            .saturating_add(previous.opcode.size())
+            .min(bytecode.len());
+        let operand_start = previous.offset.saturating_add(1).min(previous_end);
+        let operand_bytes = bytecode[operand_start..previous_end].to_vec();
+        let operand_reference_valid = validate_operand_reference(
+            previous.opcode,
+            bytecode,
+            previous.offset,
+            constant_count,
+            sampler_count,
+        );
+        let (relevant_constant_count, relevant_sampler_count) = match previous.opcode {
+            Opcode::PushConstVec4 => (Some(constant_count), None),
+            Opcode::PushSamplerState => (None, Some(sampler_count)),
+            _ => (None, None),
+        };
+
+        let operand_metadata = RelevantOperandMetadata {
+            bytes: operand_bytes,
+            constant_count: relevant_constant_count,
+            sampler_count: relevant_sampler_count,
+            reference_index: matches!(
+                previous.opcode,
+                Opcode::PushConstVec4 | Opcode::PushSamplerState
+            )
+            .then(|| bytecode.get(previous.offset.saturating_add(1)).copied())
+            .flatten(),
+            reference_valid: operand_reference_valid,
+        };
+
+        self.by_opcode.insert(
+            opcode_byte,
+            RepresentativeFailureSample {
+                resource_id: resource_id.to_string(),
+                tag: tag.to_string(),
+                stage: stage.to_string(),
+                bytecode_len: bytecode.len(),
+                failure_offset: *offset,
+                previous: previous.clone(),
+                preceding_bytes: bytecode[preceding_start..*offset].to_vec(),
+                following_bytes: bytecode[following_start..following_end].to_vec(),
+                bytecode_prefix: bytecode[..bytecode.len().min(32)].to_vec(),
+                operand_metadata,
+            },
+        );
+    }
+
+    fn report(&self) {
+        for opcode in REPRESENTATIVE_PREVIOUS_OPCODES {
+            let Some(sample) = self.by_opcode.get(&(opcode as u8)) else {
+                tracing::warn!(
+                    previous_opcode = ?opcode,
+                    "No real expression sample found for TFX opcode"
+                );
+                continue;
+            };
+
+            tracing::info!(
+                resource_id = %sample.resource_id,
+                tag = %sample.tag,
+                stage = %sample.stage,
+                bytecode_len = sample.bytecode_len,
+                first_unsupported_opcode = "0x00",
+                failure_offset = sample.failure_offset,
+                previous_instruction = %format_instruction(Some(&sample.previous)),
+                bytes_before_failure = %format_bytes(&sample.preceding_bytes),
+                bytes_after_failure = %format_bytes(&sample.following_bytes),
+                bytecode_prefix = %format_bytes(&sample.bytecode_prefix),
+                operand_bytes = %format_bytes(&sample.operand_metadata.bytes),
+                constant_count = ?sample.operand_metadata.constant_count,
+                sampler_count = ?sample.operand_metadata.sampler_count,
+                reference_index = ?sample.operand_metadata.reference_index,
+                reference_valid = ?sample.operand_metadata.reference_valid,
+                "Representative real TFX expression failure"
+            );
+        }
+    }
+}
+
 pub fn run(detail_limit: usize) -> anyhow::Result<()> {
     ensure!(
         detail_limit > 0,
@@ -240,6 +386,7 @@ pub fn run(detail_limit: usize) -> anyhow::Result<()> {
 
     let mut reports = Vec::new();
     let mut boundary_experiments = BoundaryExperimentTotals::default();
+    let mut representative_samples = RepresentativeFailureSamples::default();
     let mut parse_errors = Vec::new();
     let mut parse_error_count = 0usize;
     let mut empty_stages = 0usize;
@@ -275,6 +422,15 @@ pub fn run(detail_limit: usize) -> anyhow::Result<()> {
             if let Some(experiment) = experiment {
                 boundary_experiments.record(experiment, *tag);
             }
+            representative_samples.capture(
+                &report.resource_id,
+                &report.tag.to_string(),
+                &format!("{:?}", report.stage),
+                bytecode,
+                &report.outcome,
+                stage_data.core.bytecode_constants.len(),
+                stage_data.core.samplers.len(),
+            );
             reports.push(report);
         }
     }
@@ -315,6 +471,15 @@ pub fn run(detail_limit: usize) -> anyhow::Result<()> {
             if let Some(experiment) = experiment {
                 boundary_experiments.record(experiment, *tag);
             }
+            representative_samples.capture(
+                &report.resource_id,
+                &report.tag.to_string(),
+                &format!("{:?}", report.stage),
+                bytecode,
+                &report.outcome,
+                stage_data.core.bytecode_constants.len(),
+                stage_data.core.samplers.len(),
+            );
             reports.push(report);
         }
     }
@@ -328,6 +493,7 @@ pub fn run(detail_limit: usize) -> anyhow::Result<()> {
         &parse_errors,
         detail_limit,
         &boundary_experiments,
+        &representative_samples,
         manager.version,
         manager.platform,
     );
@@ -701,6 +867,7 @@ fn report_results(
     parse_errors: &[String],
     detail_limit: usize,
     boundary_experiments: &BoundaryExperimentTotals,
+    representative_samples: &RepresentativeFailureSamples,
     version: tiger_pkg::GameVersion,
     platform: tiger_pkg::PackagePlatform,
 ) {
@@ -750,6 +917,7 @@ fn report_results(
 
     report_zero_opcode_analysis(reports);
     boundary_experiments.report();
+    representative_samples.report();
     report_focus_patterns(reports, true);
     report_focus_patterns(reports, false);
 
@@ -1242,7 +1410,10 @@ fn format_instruction(instruction: Option<&InstructionSummary>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{CandidateParseOutcome, DecodeOutcome, decode, run_size_override_experiment};
+    use super::{
+        CandidateParseOutcome, DecodeOutcome, RepresentativeFailureSamples, decode,
+        run_size_override_experiment,
+    };
     use deimos_render::tfx::expression_vm::opcodes::Opcode;
 
     #[test]
@@ -1336,5 +1507,97 @@ mod tests {
             ));
             assert_eq!(experiment.local_boundary.zero_extra_bytes, 1);
         }
+    }
+
+    #[test]
+    fn captures_only_one_sample_per_previous_opcode() {
+        let fixtures = [
+            (
+                &[0x61, 0x00, 0x00, 0x0F][..],
+                0,
+                1,
+                Opcode::PushSamplerState,
+            ),
+            (
+                &[0x62, 0x01, 0x02, 0x03, 0x04, 0x00, 0x0F][..],
+                0,
+                0,
+                Opcode::PushObjectChannelVector,
+            ),
+            (&[0x42, 0x00, 0x00, 0x0F][..], 1, 0, Opcode::PushConstVec4),
+        ];
+        let mut samples = RepresentativeFailureSamples::default();
+
+        for (bytecode, constants, samplers, expected_opcode) in fixtures {
+            let (outcome, _) = decode(bytecode);
+            assert!(matches!(
+                outcome,
+                DecodeOutcome::UnsupportedOpcode { opcode: 0, .. }
+            ));
+            samples.capture(
+                "scope=fixture",
+                "fixture-tag",
+                "Vertex",
+                bytecode,
+                &outcome,
+                constants,
+                samplers,
+            );
+            assert!(samples.by_opcode.contains_key(&(expected_opcode as u8)));
+        }
+
+        let later_sampler_failure = [0x61, 0x00, 0x00, 0x0F];
+        let (outcome, _) = decode(&later_sampler_failure);
+        samples.capture(
+            "scope=later",
+            "later-tag",
+            "Pixel",
+            &later_sampler_failure,
+            &outcome,
+            0,
+            1,
+        );
+
+        assert_eq!(samples.by_opcode.len(), 3);
+        assert_eq!(
+            samples
+                .by_opcode
+                .get(&(Opcode::PushSamplerState as u8))
+                .unwrap()
+                .resource_id,
+            "scope=fixture"
+        );
+    }
+
+    #[test]
+    fn representative_sample_windows_are_bounded_and_include_operand_metadata() {
+        let mut bytecode = vec![0x0F; 40];
+        bytecode.extend([0x42, 0x07, 0x00]);
+        bytecode.extend([0x0F; 18]);
+        let (outcome, _) = decode(&bytecode);
+        let mut samples = RepresentativeFailureSamples::default();
+
+        samples.capture(
+            "scope=fixture",
+            "fixture-tag",
+            "Vertex",
+            &bytecode,
+            &outcome,
+            8,
+            0,
+        );
+
+        let sample = samples
+            .by_opcode
+            .get(&(Opcode::PushConstVec4 as u8))
+            .unwrap();
+        assert_eq!(sample.failure_offset, 42);
+        assert_eq!(sample.preceding_bytes.len(), 16);
+        assert_eq!(sample.following_bytes.len(), 16);
+        assert_eq!(sample.bytecode_prefix, [0x0F; 32]);
+        assert_eq!(sample.operand_metadata.bytes, [0x07]);
+        assert_eq!(sample.operand_metadata.constant_count, Some(8));
+        assert_eq!(sample.operand_metadata.reference_index, Some(7));
+        assert_eq!(sample.operand_metadata.reference_valid, Some(true));
     }
 }
