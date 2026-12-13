@@ -1,7 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::ensure;
-use deimos_data::tfx::{ShaderStage, scope::SScope, technique::STechnique};
+use anyhow::{Context, ensure};
+use deimos_data::tfx::{
+    ShaderStage,
+    scope::SScope,
+    technique::{SDynamicCore, STechnique},
+};
 use deimos_render::tfx::expression_vm::opcodes::{Opcode, OpcodeIterator};
 use tiger_parse::PackageManagerExt;
 use tiger_pkg::{TagHash, package_manager};
@@ -13,13 +17,15 @@ const MAX_PARSE_ERROR_SAMPLES: usize = 8;
 const MAX_FOCUS_TRANSITIONS: usize = 12;
 const MAX_STAT_ROWS: usize = 20;
 const MAX_MARKER_OFFSETS_IN_LOG: usize = 32;
+const MAX_SEMANTIC_EXAMPLES: usize = 16;
+const ORIGINAL_CRASH_SCOPE_TAG: u32 = 0x80A9A034;
 const REPRESENTATIVE_PREVIOUS_OPCODES: [Opcode; 3] = [
     Opcode::PushSamplerState,
     Opcode::PushObjectChannelVector,
     Opcode::PushConstVec4,
 ];
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct InstructionSummary {
     offset: usize,
     opcode: Opcode,
@@ -87,17 +93,25 @@ struct RepresentativeFailureSamples {
 }
 
 struct RepresentativeFailureSample {
-    resource_id: String,
-    tag: String,
-    stage: String,
-    bytecode: Vec<u8>,
-    bytecode_len: usize,
+    expression: SemanticExpression,
     failure_offset: usize,
     previous: InstructionSummary,
     preceding_bytes: Vec<u8>,
     following_bytes: Vec<u8>,
     bytecode_prefix: Vec<u8>,
     operand_metadata: RelevantOperandMetadata,
+}
+
+#[derive(Clone)]
+struct SemanticExpression {
+    resource_id: String,
+    tag: String,
+    stage: String,
+    bytecode: Vec<u8>,
+    constant_count: usize,
+    sampler_count: usize,
+    output_count: Option<usize>,
+    output_metadata_error: Option<String>,
 }
 
 struct RelevantOperandMetadata {
@@ -122,6 +136,82 @@ struct ZeroMarkerExperiment {
     truncated_instruction: Option<(usize, u8, usize, usize)>,
     skipped_zero_bytes: usize,
     reached_end: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct DecodedInstruction {
+    offset: usize,
+    opcode: Opcode,
+    operands: Vec<u8>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct MarkerDecodedStream {
+    experiment: ZeroMarkerExperiment,
+    instructions: Vec<DecodedInstruction>,
+}
+
+#[derive(Debug)]
+struct ReferenceCheck {
+    offset: usize,
+    opcode: Opcode,
+    kind: &'static str,
+    index: usize,
+    span: usize,
+    bound: Option<usize>,
+    valid: Option<bool>,
+}
+
+#[derive(Default)]
+struct ReferenceTotals {
+    total: usize,
+    valid: usize,
+    invalid: usize,
+    unchecked: usize,
+    examples: Vec<ReferenceCheck>,
+}
+
+impl ReferenceTotals {
+    fn record(&mut self, check: ReferenceCheck) {
+        self.total += 1;
+        match check.valid {
+            Some(true) => self.valid += 1,
+            Some(false) => self.invalid += 1,
+            None => self.unchecked += 1,
+        }
+        if self.examples.len() < MAX_SEMANTIC_EXAMPLES {
+            self.examples.push(check);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct StackIssue {
+    offset: usize,
+    opcode: Opcode,
+    depth: usize,
+    required: usize,
+}
+
+#[derive(Default)]
+struct SemanticDiagnostics {
+    constant_references: ReferenceTotals,
+    sampler_references: ReferenceTotals,
+    output_references: ReferenceTotals,
+    temp_references: ReferenceTotals,
+    stack_underflows: Vec<StackIssue>,
+    stack_underflow_count: usize,
+    stack_overflows: Vec<StackIssue>,
+    stack_overflow_count: usize,
+    empty_stack_pops: Vec<(usize, Opcode)>,
+    empty_stack_pop_count: usize,
+    unsupported_interpreter_ops: Vec<(usize, Opcode)>,
+    unsupported_interpreter_count: usize,
+    stack_tracking_complete: bool,
+    stack_peak: usize,
+    stack_final_depth: Option<usize>,
+    instructions_after_return: usize,
+    operand_length_error: Option<(usize, u8, usize, usize)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -276,16 +366,21 @@ impl BoundaryExperimentTotals {
 }
 
 impl RepresentativeFailureSamples {
-    fn capture(
-        &mut self,
-        resource_id: &str,
-        tag: &str,
-        stage: &str,
-        bytecode: &[u8],
-        outcome: &DecodeOutcome,
-        constant_count: usize,
-        sampler_count: usize,
-    ) {
+    fn should_capture(&self, outcome: &DecodeOutcome) -> bool {
+        let DecodeOutcome::UnsupportedOpcode {
+            opcode: 0,
+            previous: Some(previous),
+            ..
+        } = outcome
+        else {
+            return false;
+        };
+
+        REPRESENTATIVE_PREVIOUS_OPCODES.contains(&previous.opcode)
+            && !self.by_opcode.contains_key(&(previous.opcode as u8))
+    }
+
+    fn capture(&mut self, expression: SemanticExpression, outcome: &DecodeOutcome) {
         let DecodeOutcome::UnsupportedOpcode {
             opcode: 0,
             offset,
@@ -296,7 +391,8 @@ impl RepresentativeFailureSamples {
             return;
         };
 
-        if !REPRESENTATIVE_PREVIOUS_OPCODES.contains(&previous.opcode) || *offset >= bytecode.len()
+        if !REPRESENTATIVE_PREVIOUS_OPCODES.contains(&previous.opcode)
+            || *offset >= expression.bytecode.len()
         {
             return;
         }
@@ -307,24 +403,26 @@ impl RepresentativeFailureSamples {
         }
 
         let preceding_start = offset.saturating_sub(16);
-        let following_start = offset.saturating_add(1).min(bytecode.len());
-        let following_end = following_start.saturating_add(16).min(bytecode.len());
+        let following_start = offset.saturating_add(1).min(expression.bytecode.len());
+        let following_end = following_start
+            .saturating_add(16)
+            .min(expression.bytecode.len());
         let previous_end = previous
             .offset
             .saturating_add(previous.opcode.size())
-            .min(bytecode.len());
+            .min(expression.bytecode.len());
         let operand_start = previous.offset.saturating_add(1).min(previous_end);
-        let operand_bytes = bytecode[operand_start..previous_end].to_vec();
+        let operand_bytes = expression.bytecode[operand_start..previous_end].to_vec();
         let operand_reference_valid = validate_operand_reference(
             previous.opcode,
-            bytecode,
+            &expression.bytecode,
             previous.offset,
-            constant_count,
-            sampler_count,
+            expression.constant_count,
+            expression.sampler_count,
         );
         let (relevant_constant_count, relevant_sampler_count) = match previous.opcode {
-            Opcode::PushConstVec4 => (Some(constant_count), None),
-            Opcode::PushSamplerState => (None, Some(sampler_count)),
+            Opcode::PushConstVec4 => (Some(expression.constant_count), None),
+            Opcode::PushSamplerState => (None, Some(expression.sampler_count)),
             _ => (None, None),
         };
 
@@ -336,24 +434,28 @@ impl RepresentativeFailureSamples {
                 previous.opcode,
                 Opcode::PushConstVec4 | Opcode::PushSamplerState
             )
-            .then(|| bytecode.get(previous.offset.saturating_add(1)).copied())
+            .then(|| {
+                expression
+                    .bytecode
+                    .get(previous.offset.saturating_add(1))
+                    .copied()
+            })
             .flatten(),
             reference_valid: operand_reference_valid,
         };
+        let preceding_bytes = expression.bytecode[preceding_start..*offset].to_vec();
+        let following_bytes = expression.bytecode[following_start..following_end].to_vec();
+        let bytecode_prefix = expression.bytecode[..expression.bytecode.len().min(32)].to_vec();
 
         self.by_opcode.insert(
             opcode_byte,
             RepresentativeFailureSample {
-                resource_id: resource_id.to_string(),
-                tag: tag.to_string(),
-                stage: stage.to_string(),
-                bytecode: bytecode.to_vec(),
-                bytecode_len: bytecode.len(),
+                expression,
                 failure_offset: *offset,
                 previous: previous.clone(),
-                preceding_bytes: bytecode[preceding_start..*offset].to_vec(),
-                following_bytes: bytecode[following_start..following_end].to_vec(),
-                bytecode_prefix: bytecode[..bytecode.len().min(32)].to_vec(),
+                preceding_bytes,
+                following_bytes,
+                bytecode_prefix,
                 operand_metadata,
             },
         );
@@ -369,13 +471,18 @@ impl RepresentativeFailureSamples {
                 continue;
             };
 
-            let strict = summarize_strict_parse(&sample.bytecode);
-            let marker_experiment = parse_with_zero_marker(&sample.bytecode);
+            let strict = summarize_strict_parse(&sample.expression.bytecode);
+            let marker_experiment = parse_with_zero_marker(&sample.expression.bytecode);
+            let semantic = validate_semantics(
+                &sample.expression,
+                &marker_experiment.instructions,
+                &marker_experiment.experiment,
+            );
             tracing::info!(
-                resource_id = %sample.resource_id,
-                tag = %sample.tag,
-                stage = %sample.stage,
-                bytecode_len = sample.bytecode_len,
+                resource_id = %sample.expression.resource_id,
+                tag = %sample.expression.tag,
+                stage = %sample.expression.stage,
+                bytecode_len = sample.expression.bytecode.len(),
                 first_unsupported_opcode = "0x00",
                 failure_offset = sample.failure_offset,
                 previous_instruction = %format_instruction(Some(&sample.previous)),
@@ -390,23 +497,45 @@ impl RepresentativeFailureSamples {
                 strict_first_unsupported = ?strict.first_unsupported,
                 strict_truncated_instruction = ?strict.truncated_instruction,
                 strict_reached_end = strict.reached_end,
-                zero_marker_offsets = ?marker_experiment
+                zero_marker_offsets = ?marker_experiment.experiment
                     .marker_offsets
                     .iter()
                     .take(MAX_MARKER_OFFSETS_IN_LOG)
                     .collect::<Vec<_>>(),
-                omitted_zero_marker_offsets = marker_experiment
+                omitted_zero_marker_offsets = marker_experiment.experiment
                     .marker_offsets
                     .len()
                     .saturating_sub(MAX_MARKER_OFFSETS_IN_LOG),
-                zero_marker_skipped_bytes = marker_experiment.skipped_zero_bytes,
-                marker_additional_unsupported_opcodes = ?marker_experiment.additional_unsupported,
-                marker_truncated_instruction = ?marker_experiment.truncated_instruction,
-                marker_reached_end = marker_experiment.reached_end,
+                zero_marker_skipped_bytes = marker_experiment.experiment.skipped_zero_bytes,
+                marker_additional_unsupported_opcodes = ?marker_experiment
+                    .experiment
+                    .additional_unsupported,
+                marker_truncated_instruction = ?marker_experiment
+                    .experiment
+                    .truncated_instruction,
+                marker_reached_end = marker_experiment.experiment.reached_end,
                 "Representative real TFX expression failure"
+            );
+            report_semantic_validation(
+                "representative",
+                &sample.expression,
+                &strict,
+                &marker_experiment,
+                &semantic,
             );
         }
     }
+}
+
+fn failure_follows_opcode(outcome: &DecodeOutcome, opcode: Opcode) -> bool {
+    matches!(
+        outcome,
+        DecodeOutcome::UnsupportedOpcode {
+            opcode: 0,
+            previous: Some(previous),
+            ..
+        } if previous.opcode == opcode
+    )
 }
 
 fn summarize_strict_parse(bytecode: &[u8]) -> StrictParseSummary {
@@ -435,19 +564,20 @@ fn summarize_strict_parse(bytecode: &[u8]) -> StrictParseSummary {
     }
 }
 
-fn parse_with_zero_marker(bytecode: &[u8]) -> ZeroMarkerExperiment {
-    let mut result = ZeroMarkerExperiment::default();
+fn parse_with_zero_marker(bytecode: &[u8]) -> MarkerDecodedStream {
+    let mut experiment = ZeroMarkerExperiment::default();
+    let mut instructions = Vec::new();
     let mut offset = 0usize;
 
     while offset < bytecode.len() {
         let byte = bytecode[offset];
         let Ok(opcode) = Opcode::try_from(byte) else {
             if byte == 0 {
-                result.marker_offsets.push(offset);
-                result.skipped_zero_bytes += 1;
+                experiment.marker_offsets.push(offset);
+                experiment.skipped_zero_bytes += 1;
                 offset += 1;
             } else {
-                result.additional_unsupported.push((offset, byte));
+                experiment.additional_unsupported.push((offset, byte));
                 break;
             }
             continue;
@@ -456,17 +586,565 @@ fn parse_with_zero_marker(bytecode: &[u8]) -> ZeroMarkerExperiment {
         let instruction_size = opcode.size();
         let available_size = bytecode.len() - offset;
         if instruction_size > available_size {
-            result.truncated_instruction = Some((offset, byte, instruction_size, available_size));
+            experiment.truncated_instruction =
+                Some((offset, byte, instruction_size, available_size));
             break;
         }
 
+        instructions.push(DecodedInstruction {
+            offset,
+            opcode,
+            operands: bytecode[offset + 1..offset + instruction_size].to_vec(),
+        });
         offset += instruction_size;
     }
 
-    result.reached_end = offset == bytecode.len()
-        && result.additional_unsupported.is_empty()
-        && result.truncated_instruction.is_none();
+    experiment.reached_end = offset == bytecode.len()
+        && experiment.additional_unsupported.is_empty()
+        && experiment.truncated_instruction.is_none();
+    MarkerDecodedStream {
+        experiment,
+        instructions,
+    }
+}
+
+fn make_semantic_expression(
+    resource_id: String,
+    tag: String,
+    stage: String,
+    core: &SDynamicCore,
+) -> SemanticExpression {
+    let (output_count, output_metadata_error) = match read_output_count(core) {
+        Ok(count) => (Some(count), None),
+        Err(error) => {
+            let error = format!("{error:#}");
+            tracing::warn!(
+                resource_id = %resource_id,
+                tag = %tag,
+                stage = %stage,
+                error = %error,
+                "Could not resolve TFX output-buffer length"
+            );
+            (None, Some(error))
+        }
+    };
+
+    SemanticExpression {
+        resource_id,
+        tag,
+        stage,
+        bytecode: core.bytecode.clone(),
+        constant_count: core.bytecode_constants.len(),
+        sampler_count: core.samplers.len(),
+        output_count,
+        output_metadata_error,
+    }
+}
+
+fn read_output_count(core: &SDynamicCore) -> anyhow::Result<usize> {
+    if core.constant_buffer.is_some() {
+        let manager = package_manager();
+        let entry = manager
+            .get_entry(core.constant_buffer)
+            .context("getting constant-buffer tag entry")?;
+        let data = manager
+            .read_tag(entry.reference)
+            .context("reading constant-buffer tag")?;
+        ensure!(
+            data.len() % 16 == 0,
+            "constant-buffer byte length {} is not a multiple of 16",
+            data.len()
+        );
+        Ok(data.len() / 16)
+    } else {
+        Ok(core.unk30.len())
+    }
+}
+
+fn validate_semantics(
+    expression: &SemanticExpression,
+    instructions: &[DecodedInstruction],
+    parse_result: &ZeroMarkerExperiment,
+) -> SemanticDiagnostics {
+    let mut result = SemanticDiagnostics {
+        stack_tracking_complete: true,
+        operand_length_error: parse_result.truncated_instruction,
+        ..SemanticDiagnostics::default()
+    };
+    let mut stack_depth = 0usize;
+    let mut stack_tracking_active = true;
+    let mut returned = false;
+
+    for (instruction_index, instruction) in instructions.iter().enumerate() {
+        record_operand_references(expression, instruction, &mut result);
+
+        match interpreter_support(instruction.opcode) {
+            InterpreterSupport::Supported => {}
+            InterpreterSupport::ExplicitlyUnsupported | InterpreterSupport::Unimplemented => {
+                result.unsupported_interpreter_count += 1;
+                if result.unsupported_interpreter_ops.len() < MAX_SEMANTIC_EXAMPLES {
+                    result
+                        .unsupported_interpreter_ops
+                        .push((instruction.offset, instruction.opcode));
+                }
+                if matches!(
+                    interpreter_support(instruction.opcode),
+                    InterpreterSupport::Unimplemented
+                ) || matches!(stack_behavior(instruction.opcode), StackBehavior::Unknown)
+                {
+                    stack_tracking_active = false;
+                    result.stack_tracking_complete = false;
+                }
+            }
+        }
+
+        if instruction.opcode == Opcode::ExtReturn {
+            result.instructions_after_return =
+                instructions.len().saturating_sub(instruction_index + 1);
+            returned = true;
+            break;
+        }
+
+        if !stack_tracking_active {
+            continue;
+        }
+
+        match stack_behavior(instruction.opcode) {
+            StackBehavior::NoChange => {}
+            StackBehavior::Push(count) => {
+                const EFFECTIVE_STACK_CAPACITY: usize = 31;
+                if stack_depth.saturating_add(count) > EFFECTIVE_STACK_CAPACITY {
+                    result.stack_overflow_count += 1;
+                    if result.stack_overflows.len() < MAX_SEMANTIC_EXAMPLES {
+                        result.stack_overflows.push(StackIssue {
+                            offset: instruction.offset,
+                            opcode: instruction.opcode,
+                            depth: stack_depth,
+                            required: count,
+                        });
+                    }
+                    stack_tracking_active = false;
+                    result.stack_tracking_complete = false;
+                } else {
+                    stack_depth += count;
+                    result.stack_peak = result.stack_peak.max(stack_depth);
+                }
+            }
+            StackBehavior::Consume { required, consumed } => {
+                if stack_depth < required {
+                    result.stack_underflow_count += 1;
+                    if result.stack_underflows.len() < MAX_SEMANTIC_EXAMPLES {
+                        result.stack_underflows.push(StackIssue {
+                            offset: instruction.offset,
+                            opcode: instruction.opcode,
+                            depth: stack_depth,
+                            required,
+                        });
+                    }
+                    stack_tracking_active = false;
+                    result.stack_tracking_complete = false;
+                } else {
+                    stack_depth -= consumed;
+                }
+            }
+            StackBehavior::SaturatingPop => {
+                if stack_depth == 0 {
+                    result.empty_stack_pop_count += 1;
+                    if result.empty_stack_pops.len() < MAX_SEMANTIC_EXAMPLES {
+                        result
+                            .empty_stack_pops
+                            .push((instruction.offset, instruction.opcode));
+                    }
+                } else {
+                    stack_depth -= 1;
+                }
+            }
+            StackBehavior::Unknown => {
+                stack_tracking_active = false;
+                result.stack_tracking_complete = false;
+            }
+        }
+    }
+
+    if stack_tracking_active && !returned {
+        result.stack_final_depth = Some(stack_depth);
+    }
     result
+}
+
+fn record_operand_references(
+    expression: &SemanticExpression,
+    instruction: &DecodedInstruction,
+    result: &mut SemanticDiagnostics,
+) {
+    let index = instruction.operands.first().copied().map(usize::from);
+    let record = |totals: &mut ReferenceTotals, kind, span, bound, index: Option<usize>| {
+        let valid = index.zip(bound).map(|(index, bound)| {
+            index
+                .checked_add(span)
+                .map(|end| end <= bound)
+                .unwrap_or(false)
+        });
+        totals.record(ReferenceCheck {
+            offset: instruction.offset,
+            opcode: instruction.opcode,
+            kind,
+            index: index.unwrap_or_default(),
+            span,
+            bound,
+            valid,
+        });
+    };
+
+    match instruction.opcode {
+        Opcode::PushConstVec4 => record(
+            &mut result.constant_references,
+            "constant",
+            1,
+            Some(expression.constant_count),
+            index,
+        ),
+        Opcode::LerpConstant => record(
+            &mut result.constant_references,
+            "constant",
+            2,
+            Some(expression.constant_count),
+            index,
+        ),
+        Opcode::Spline4Const => record(
+            &mut result.constant_references,
+            "constant",
+            5,
+            Some(expression.constant_count),
+            index,
+        ),
+        Opcode::Spline8Const | Opcode::Spline8ChainConst => record(
+            &mut result.constant_references,
+            "constant",
+            10,
+            Some(expression.constant_count),
+            index,
+        ),
+        Opcode::Gradient4Const => record(
+            &mut result.constant_references,
+            "constant",
+            6,
+            Some(expression.constant_count),
+            index,
+        ),
+        Opcode::Unknown0x49 => record(
+            &mut result.constant_references,
+            "constant",
+            11,
+            Some(expression.constant_count),
+            index,
+        ),
+        Opcode::PushSamplerState => record(
+            &mut result.sampler_references,
+            "sampler",
+            1,
+            Some(expression.sampler_count),
+            index,
+        ),
+        Opcode::PushFromOutput | Opcode::PopOutput => record(
+            &mut result.output_references,
+            "output",
+            1,
+            expression.output_count,
+            index,
+        ),
+        Opcode::PopOutputMat4 => record(
+            &mut result.output_references,
+            "output",
+            4,
+            expression.output_count,
+            index,
+        ),
+        Opcode::PushTemp | Opcode::PopTemp => {
+            record(&mut result.temp_references, "temporary", 1, Some(16), index)
+        }
+        _ => {}
+    }
+}
+
+#[derive(Clone, Copy)]
+enum InterpreterSupport {
+    Supported,
+    ExplicitlyUnsupported,
+    Unimplemented,
+}
+
+fn interpreter_support(opcode: Opcode) -> InterpreterSupport {
+    match opcode {
+        Opcode::PushSamplerState
+        | Opcode::PopTextureView
+        | Opcode::PopSamplerState
+        | Opcode::PopUav => InterpreterSupport::ExplicitlyUnsupported,
+
+        Opcode::ExtReturn
+        | Opcode::Add
+        | Opcode::Add_
+        | Opcode::Subtract
+        | Opcode::Multiply
+        | Opcode::Multiply_
+        | Opcode::Divide
+        | Opcode::IsZero
+        | Opcode::Min
+        | Opcode::Max
+        | Opcode::LessThan
+        | Opcode::Dot
+        | Opcode::Merge1_3
+        | Opcode::Merge2_2
+        | Opcode::Merge3_1
+        | Opcode::Cubic
+        | Opcode::Lerp
+        | Opcode::LerpSaturated
+        | Opcode::MultiplyAdd
+        | Opcode::Clamp
+        | Opcode::Abs
+        | Opcode::Signum
+        | Opcode::Floor
+        | Opcode::Ceil
+        | Opcode::Round
+        | Opcode::Frac
+        | Opcode::Unknown0x1F
+        | Opcode::Negate
+        | Opcode::VectorRotationsSin
+        | Opcode::VectorRotationsCos
+        | Opcode::VectorRotationsSinCos
+        | Opcode::Splat
+        | Opcode::Permute
+        | Opcode::Saturate
+        | Opcode::Unknown0x25
+        | Opcode::Triangle
+        | Opcode::Jitter
+        | Opcode::Wander
+        | Opcode::Rand
+        | Opcode::RandSmooth
+        | Opcode::TransformVec4
+        | Opcode::PushConstVec4
+        | Opcode::LerpConstant
+        | Opcode::Spline4Const
+        | Opcode::Spline8Const
+        | Opcode::Spline8ChainConst
+        | Opcode::Gradient4Const
+        | Opcode::Unknown0x49
+        | Opcode::PushTemp
+        | Opcode::PopTemp
+        | Opcode::PushExternInputFloat
+        | Opcode::PushExternInputVec4
+        | Opcode::PushExternInputMat4
+        | Opcode::PushExternInputTextureView
+        | Opcode::PushExternInputUav
+        | Opcode::PushFromOutput
+        | Opcode::PopOutput
+        | Opcode::PopOutputMat4
+        | Opcode::Unknown0x5e
+        | Opcode::PushGlobalChannelVector
+        | Opcode::PushObjectChannelVector
+        | Opcode::PushTexDimensions
+        | Opcode::PushTexTilingParams
+        | Opcode::PushTexTileLayerCount
+        | Opcode::Unknown0x3D => InterpreterSupport::Supported,
+
+        _ => InterpreterSupport::Unimplemented,
+    }
+}
+
+enum StackBehavior {
+    NoChange,
+    Push(usize),
+    Consume { required: usize, consumed: usize },
+    SaturatingPop,
+    Unknown,
+}
+
+fn stack_behavior(opcode: Opcode) -> StackBehavior {
+    match opcode {
+        Opcode::PushConstVec4
+        | Opcode::PushTemp
+        | Opcode::PushExternInputFloat
+        | Opcode::PushExternInputVec4
+        | Opcode::PushExternInputTextureView
+        | Opcode::PushExternInputUav
+        | Opcode::PushFromOutput
+        | Opcode::PushGlobalChannelVector
+        | Opcode::Unknown0x5e
+        | Opcode::PushObjectChannelVector
+        | Opcode::PushTexDimensions
+        | Opcode::PushTexTilingParams
+        | Opcode::PushTexTileLayerCount => StackBehavior::Push(1),
+        Opcode::PushSamplerState => StackBehavior::Push(1),
+        Opcode::PushExternInputMat4 => StackBehavior::Push(4),
+        Opcode::PopOutput
+        | Opcode::PopTemp
+        | Opcode::PopTextureView
+        | Opcode::PopSamplerState
+        | Opcode::PopUav => StackBehavior::SaturatingPop,
+        Opcode::PopOutputMat4 | Opcode::TransformVec4 => StackBehavior::Consume {
+            required: 4,
+            consumed: 4,
+        },
+        Opcode::Lerp | Opcode::LerpSaturated | Opcode::MultiplyAdd | Opcode::Clamp => {
+            StackBehavior::Consume {
+                required: 2,
+                consumed: 2,
+            }
+        }
+        Opcode::Add
+        | Opcode::Add_
+        | Opcode::Subtract
+        | Opcode::Multiply
+        | Opcode::Multiply_
+        | Opcode::Divide
+        | Opcode::Min
+        | Opcode::Max
+        | Opcode::LessThan
+        | Opcode::Dot
+        | Opcode::Merge1_3
+        | Opcode::Merge2_2
+        | Opcode::Merge3_1
+        | Opcode::Cubic
+        | Opcode::Spline8ChainConst
+        | Opcode::Unknown0x3D => StackBehavior::Consume {
+            required: 1,
+            consumed: 1,
+        },
+        _ if matches!(interpreter_support(opcode), InterpreterSupport::Supported) => {
+            StackBehavior::NoChange
+        }
+        _ => StackBehavior::Unknown,
+    }
+}
+
+fn report_original_crash_expression(expression: &SemanticExpression) {
+    let strict = summarize_strict_parse(&expression.bytecode);
+    let marker = parse_with_zero_marker(&expression.bytecode);
+    let semantics = validate_semantics(expression, &marker.instructions, &marker.experiment);
+    report_semantic_validation("original_crash", expression, &strict, &marker, &semantics);
+}
+
+fn report_semantic_validation(
+    role: &str,
+    expression: &SemanticExpression,
+    strict: &StrictParseSummary,
+    marker: &MarkerDecodedStream,
+    semantic: &SemanticDiagnostics,
+) {
+    let has_invalid_reference = [
+        &semantic.constant_references,
+        &semantic.sampler_references,
+        &semantic.output_references,
+        &semantic.temp_references,
+    ]
+    .iter()
+    .any(|references| references.invalid > 0);
+    let has_known_contradiction = has_invalid_reference
+        || semantic.operand_length_error.is_some()
+        || semantic.stack_underflow_count > 0
+        || semantic.stack_overflow_count > 0;
+    let references_complete = [
+        &semantic.constant_references,
+        &semantic.sampler_references,
+        &semantic.output_references,
+        &semantic.temp_references,
+    ]
+    .iter()
+    .all(|references| references.unchecked == 0);
+    let semantic_checks_complete = strict.reached_end
+        && marker.experiment.reached_end
+        && marker.experiment.skipped_zero_bytes == 0
+        && marker.experiment.additional_unsupported.is_empty()
+        && marker.experiment.truncated_instruction.is_none()
+        && semantic.unsupported_interpreter_count == 0
+        && semantic.stack_tracking_complete
+        && semantic.instructions_after_return == 0
+        && references_complete
+        && (semantic.output_references.total == 0 || expression.output_count.is_some())
+        && expression.output_metadata_error.is_none();
+    let semantic_plausibility = if has_known_contradiction {
+        "known_contradiction"
+    } else if semantic_checks_complete {
+        "plausible_under_current_model"
+    } else {
+        "not_established_incomplete_checks"
+    };
+
+    tracing::info!(
+        role,
+        resource_id = %expression.resource_id,
+        tag = %expression.tag,
+        stage = %expression.stage,
+        bytecode_len = expression.bytecode.len(),
+        constant_count = expression.constant_count,
+        sampler_count = expression.sampler_count,
+        output_count = ?expression.output_count,
+        output_metadata_error = ?expression.output_metadata_error,
+        strict_first_unsupported = ?strict.first_unsupported,
+        strict_truncated_instruction = ?strict.truncated_instruction,
+        strict_reached_end = strict.reached_end,
+        marker_zero_offsets = ?marker
+            .experiment
+            .marker_offsets
+            .iter()
+            .take(MAX_MARKER_OFFSETS_IN_LOG)
+            .collect::<Vec<_>>(),
+        omitted_marker_zero_offsets = marker
+            .experiment
+            .marker_offsets
+            .len()
+            .saturating_sub(MAX_MARKER_OFFSETS_IN_LOG),
+        marker_zero_bytes_skipped = marker.experiment.skipped_zero_bytes,
+        marker_additional_unsupported = ?marker.experiment.additional_unsupported,
+        marker_truncated_instruction = ?marker.experiment.truncated_instruction,
+        marker_reached_end = marker.experiment.reached_end,
+        decoded_instruction_count = marker.instructions.len(),
+        constant_reference_counts = ?(
+            semantic.constant_references.total,
+            semantic.constant_references.valid,
+            semantic.constant_references.invalid,
+            semantic.constant_references.unchecked
+        ),
+        constant_reference_examples = %format_reference_checks(&semantic.constant_references.examples),
+        sampler_reference_counts = ?(
+            semantic.sampler_references.total,
+            semantic.sampler_references.valid,
+            semantic.sampler_references.invalid,
+            semantic.sampler_references.unchecked
+        ),
+        sampler_reference_examples = %format_reference_checks(&semantic.sampler_references.examples),
+        output_reference_counts = ?(
+            semantic.output_references.total,
+            semantic.output_references.valid,
+            semantic.output_references.invalid,
+            semantic.output_references.unchecked
+        ),
+        output_reference_examples = %format_reference_checks(&semantic.output_references.examples),
+        temporary_reference_counts = ?(
+            semantic.temp_references.total,
+            semantic.temp_references.valid,
+            semantic.temp_references.invalid,
+            semantic.temp_references.unchecked
+        ),
+        temporary_reference_examples = %format_reference_checks(&semantic.temp_references.examples),
+        operand_length_error = ?semantic.operand_length_error,
+        stack_underflow_count = semantic.stack_underflow_count,
+        stack_underflow_examples = %format_stack_issues(&semantic.stack_underflows),
+        stack_overflow_count = semantic.stack_overflow_count,
+        stack_overflow_examples = %format_stack_issues(&semantic.stack_overflows),
+        empty_stack_pop_count = semantic.empty_stack_pop_count,
+        empty_stack_pop_examples = ?semantic.empty_stack_pops,
+        stack_peak_depth = semantic.stack_peak,
+        stack_final_depth = ?semantic.stack_final_depth,
+        stack_tracking_complete = semantic.stack_tracking_complete,
+        unsupported_interpreter_count = semantic.unsupported_interpreter_count,
+        unsupported_interpreter_operations = ?semantic.unsupported_interpreter_ops,
+        instructions_after_return = semantic.instructions_after_return,
+        known_semantic_contradiction = has_known_contradiction,
+        semantic_plausibility,
+        fully_validated = false,
+        "TFX structural and semantic diagnostics"
+    );
 }
 
 pub fn run(detail_limit: usize) -> anyhow::Result<()> {
@@ -484,6 +1162,7 @@ pub fn run(detail_limit: usize) -> anyhow::Result<()> {
     let mut reports = Vec::new();
     let mut boundary_experiments = BoundaryExperimentTotals::default();
     let mut representative_samples = RepresentativeFailureSamples::default();
+    let mut original_crash_expression = None;
     let mut parse_errors = Vec::new();
     let mut parse_error_count = 0usize;
     let mut empty_stages = 0usize;
@@ -519,15 +1198,23 @@ pub fn run(detail_limit: usize) -> anyhow::Result<()> {
             if let Some(experiment) = experiment {
                 boundary_experiments.record(experiment, *tag);
             }
-            representative_samples.capture(
-                &report.resource_id,
-                &report.tag.to_string(),
-                &format!("{:?}", report.stage),
-                bytecode,
-                &report.outcome,
-                stage_data.core.bytecode_constants.len(),
-                stage_data.core.samplers.len(),
-            );
+            let is_original_crash =
+                tag.0 == ORIGINAL_CRASH_SCOPE_TAG && stage == ShaderStage::Vertex;
+            let is_representative = representative_samples.should_capture(&report.outcome);
+            if is_original_crash || is_representative {
+                let expression = make_semantic_expression(
+                    report.resource_id.clone(),
+                    tag.to_string(),
+                    format!("{stage:?}"),
+                    &stage_data.core,
+                );
+                if is_original_crash {
+                    original_crash_expression = Some(expression.clone());
+                }
+                if is_representative {
+                    representative_samples.capture(expression, &report.outcome);
+                }
+            }
             reports.push(report);
         }
     }
@@ -568,15 +1255,15 @@ pub fn run(detail_limit: usize) -> anyhow::Result<()> {
             if let Some(experiment) = experiment {
                 boundary_experiments.record(experiment, *tag);
             }
-            representative_samples.capture(
-                &report.resource_id,
-                &report.tag.to_string(),
-                &format!("{:?}", report.stage),
-                bytecode,
-                &report.outcome,
-                stage_data.core.bytecode_constants.len(),
-                stage_data.core.samplers.len(),
-            );
+            if representative_samples.should_capture(&report.outcome) {
+                let expression = make_semantic_expression(
+                    report.resource_id.clone(),
+                    tag.to_string(),
+                    format!("{stage:?}"),
+                    &stage_data.core,
+                );
+                representative_samples.capture(expression, &report.outcome);
+            }
             reports.push(report);
         }
     }
@@ -591,10 +1278,111 @@ pub fn run(detail_limit: usize) -> anyhow::Result<()> {
         detail_limit,
         &boundary_experiments,
         &representative_samples,
+        original_crash_expression.as_ref(),
         manager.version,
         manager.platform,
     );
 
+    Ok(())
+}
+
+pub fn run_focused_resources() -> anyhow::Result<()> {
+    let manager = package_manager();
+    let mut original_found = false;
+    let original_tag = TagHash(ORIGINAL_CRASH_SCOPE_TAG);
+    let original_scope = manager
+        .read_tag_struct::<SScope>(original_tag)
+        .with_context(|| format!("reading original crash scope tag={original_tag}"))?;
+
+    for (stage_data, stage) in original_scope.iter_stages() {
+        if stage != ShaderStage::Vertex || stage_data.core.bytecode.is_empty() {
+            continue;
+        }
+
+        let expression = make_semantic_expression(
+            format!("scope={} tag={original_tag}", original_scope.name.0),
+            original_tag.to_string(),
+            format!("{stage:?}"),
+            &stage_data.core,
+        );
+        report_original_crash_expression(&expression);
+        original_found = true;
+        break;
+    }
+    ensure!(
+        original_found,
+        "original crash scope tag={original_tag} has no non-empty Vertex expression"
+    );
+
+    let representative_techniques = [
+        (TagHash(0x80A5A02D), Opcode::PushSamplerState),
+        (TagHash(0x80A00090), Opcode::PushObjectChannelVector),
+    ];
+    let mut samples = RepresentativeFailureSamples::default();
+    for (tag, target_opcode) in representative_techniques {
+        let technique = manager
+            .read_tag_struct::<STechnique>(tag)
+            .with_context(|| format!("reading representative technique tag={tag}"))?;
+        let technique_name = manager.get_tag_name(tag).unwrap_or_else(|| tag.to_string());
+
+        for (stage, stage_data) in technique.all_shaders() {
+            let bytecode = &stage_data.core.bytecode;
+            let (outcome, _) = decode(bytecode);
+            if !failure_follows_opcode(&outcome, target_opcode) {
+                continue;
+            }
+
+            let expression = make_semantic_expression(
+                format!(
+                    "technique={technique_name} tag={tag} shader={}",
+                    stage_data.shader
+                ),
+                tag.to_string(),
+                format!("{stage:?}"),
+                &stage_data.core,
+            );
+            samples.capture(expression, &outcome);
+        }
+    }
+
+    let const_scope_tag = TagHash(0x80A0202E);
+    let const_scope = manager
+        .read_tag_struct::<SScope>(const_scope_tag)
+        .with_context(|| {
+            format!("reading PushConstVec4 representative scope tag={const_scope_tag}")
+        })?;
+    let const_scope_name = const_scope.name.0.to_string();
+    for (stage_data, stage) in const_scope.iter_stages() {
+        let bytecode = &stage_data.core.bytecode;
+        let (outcome, _) = decode(bytecode);
+        if !failure_follows_opcode(&outcome, Opcode::PushConstVec4) {
+            continue;
+        }
+
+        let expression = make_semantic_expression(
+            format!("scope={const_scope_name} tag={const_scope_tag}"),
+            const_scope_tag.to_string(),
+            format!("{stage:?}"),
+            &stage_data.core,
+        );
+        samples.capture(expression, &outcome);
+    }
+
+    for opcode in REPRESENTATIVE_PREVIOUS_OPCODES {
+        ensure!(
+            samples.by_opcode.contains_key(&(opcode as u8)),
+            "no matching representative expression found for {opcode:?} in focused resources"
+        );
+    }
+
+    samples.report();
+    tracing::info!(
+        original_crash_tag = %original_tag,
+        representative_technique_tags =
+            ?representative_techniques.map(|(tag, opcode)| (tag.to_string(), opcode)),
+        representative_const_scope_tag = %const_scope_tag,
+        "Focused TFX semantic diagnostics complete"
+    );
     Ok(())
 }
 
@@ -955,6 +1743,44 @@ fn format_bytes(bytes: &[u8]) -> String {
         .join(" ")
 }
 
+fn format_reference_checks(checks: &[ReferenceCheck]) -> String {
+    if checks.is_empty() {
+        return "none".to_string();
+    }
+    checks
+        .iter()
+        .map(|check| {
+            format!(
+                "offset=0x{:X} opcode={:?} kind={} index={} span={} bound={:?} valid={:?}",
+                check.offset,
+                check.opcode,
+                check.kind,
+                check.index,
+                check.span,
+                check.bound,
+                check.valid
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn format_stack_issues(issues: &[StackIssue]) -> String {
+    if issues.is_empty() {
+        return "none".to_string();
+    }
+    issues
+        .iter()
+        .map(|issue| {
+            format!(
+                "offset=0x{:X} opcode={:?} depth={} required={}",
+                issue.offset, issue.opcode, issue.depth, issue.required
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 fn report_results(
     reports: &[ExpressionReport],
     scope_tag_count: usize,
@@ -965,6 +1791,7 @@ fn report_results(
     detail_limit: usize,
     boundary_experiments: &BoundaryExperimentTotals,
     representative_samples: &RepresentativeFailureSamples,
+    original_crash_expression: Option<&SemanticExpression>,
     version: tiger_pkg::GameVersion,
     platform: tiger_pkg::PackagePlatform,
 ) {
@@ -1015,6 +1842,15 @@ fn report_results(
     report_zero_opcode_analysis(reports);
     boundary_experiments.report();
     representative_samples.report();
+    if let Some(expression) = original_crash_expression {
+        report_original_crash_expression(expression);
+    } else {
+        tracing::error!(
+            tag = format!("0x{ORIGINAL_CRASH_SCOPE_TAG:08X}"),
+            stage = ?ShaderStage::Vertex,
+            "Original TFX crash expression was not found"
+        );
+    }
     report_focus_patterns(reports, true);
     report_focus_patterns(reports, false);
 
@@ -1508,11 +2344,30 @@ fn format_instruction(instruction: Option<&InstructionSummary>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        CandidateParseOutcome, DecodeOutcome, RepresentativeFailureSamples, StrictParseSummary,
-        ZeroMarkerExperiment, decode, parse_with_zero_marker, run_size_override_experiment,
-        summarize_strict_parse,
+        CandidateParseOutcome, DecodeOutcome, RepresentativeFailureSamples, SemanticExpression,
+        StrictParseSummary, ZeroMarkerExperiment, decode, failure_follows_opcode,
+        parse_with_zero_marker, run_size_override_experiment, summarize_strict_parse,
+        validate_semantics,
     };
     use deimos_render::tfx::expression_vm::opcodes::Opcode;
+
+    fn semantic_expression(
+        bytecode: &[u8],
+        constant_count: usize,
+        sampler_count: usize,
+        output_count: Option<usize>,
+    ) -> SemanticExpression {
+        SemanticExpression {
+            resource_id: "fixture".to_string(),
+            tag: "fixture-tag".to_string(),
+            stage: "Vertex".to_string(),
+            bytecode: bytecode.to_vec(),
+            constant_count,
+            sampler_count,
+            output_count,
+            output_metadata_error: None,
+        }
+    }
 
     #[test]
     fn push_const_vec4_operand_is_not_misread_as_opcode() {
@@ -1551,6 +2406,25 @@ mod tests {
             patterns.zero_operand_instructions,
             [Opcode::PushConstVec4 as u8]
         );
+    }
+
+    #[test]
+    fn focused_sample_selection_requires_zero_after_requested_opcode() {
+        let (sampler_failure, _) = decode(&[0x61, 0x00, 0x00]);
+        let (object_channel_failure, _) = decode(&[0x62, 0x00, 0x00, 0x5E, 0x01, 0x00]);
+
+        assert!(failure_follows_opcode(
+            &sampler_failure,
+            Opcode::PushSamplerState
+        ));
+        assert!(!failure_follows_opcode(
+            &sampler_failure,
+            Opcode::PushObjectChannelVector
+        ));
+        assert!(failure_follows_opcode(
+            &object_channel_failure,
+            Opcode::PushObjectChannelVector
+        ));
     }
 
     #[test]
@@ -1633,13 +2507,8 @@ mod tests {
                 DecodeOutcome::UnsupportedOpcode { opcode: 0, .. }
             ));
             samples.capture(
-                "scope=fixture",
-                "fixture-tag",
-                "Vertex",
-                bytecode,
+                semantic_expression(bytecode, constants, samplers, Some(16)),
                 &outcome,
-                constants,
-                samplers,
             );
             assert!(samples.by_opcode.contains_key(&(expected_opcode as u8)));
         }
@@ -1647,13 +2516,8 @@ mod tests {
         let later_sampler_failure = [0x61, 0x00, 0x00, 0x0F];
         let (outcome, _) = decode(&later_sampler_failure);
         samples.capture(
-            "scope=later",
-            "later-tag",
-            "Pixel",
-            &later_sampler_failure,
+            semantic_expression(&later_sampler_failure, 0, 1, Some(16)),
             &outcome,
-            0,
-            1,
         );
 
         assert_eq!(samples.by_opcode.len(), 3);
@@ -1662,8 +2526,9 @@ mod tests {
                 .by_opcode
                 .get(&(Opcode::PushSamplerState as u8))
                 .unwrap()
+                .expression
                 .resource_id,
-            "scope=fixture"
+            "fixture"
         );
     }
 
@@ -1675,15 +2540,7 @@ mod tests {
         let (outcome, _) = decode(&bytecode);
         let mut samples = RepresentativeFailureSamples::default();
 
-        samples.capture(
-            "scope=fixture",
-            "fixture-tag",
-            "Vertex",
-            &bytecode,
-            &outcome,
-            8,
-            0,
-        );
+        samples.capture(semantic_expression(&bytecode, 8, 0, Some(16)), &outcome);
 
         let sample = samples
             .by_opcode
@@ -1711,8 +2568,9 @@ mod tests {
                 reached_end: false,
             }
         );
+        let marker = parse_with_zero_marker(&bytecode);
         assert_eq!(
-            parse_with_zero_marker(&bytecode),
+            marker.experiment,
             ZeroMarkerExperiment {
                 marker_offsets: vec![2, 6],
                 additional_unsupported: vec![],
@@ -1720,6 +2578,14 @@ mod tests {
                 skipped_zero_bytes: 2,
                 reached_end: true,
             }
+        );
+        assert_eq!(
+            marker
+                .instructions
+                .iter()
+                .map(|instruction| instruction.opcode)
+                .collect::<Vec<_>>(),
+            [Opcode::PushSamplerState, Opcode::Unknown0x57, Opcode::Rand]
         );
     }
 
@@ -1729,7 +2595,7 @@ mod tests {
 
         assert!(summarize_strict_parse(&bytecode).reached_end);
         assert_eq!(
-            parse_with_zero_marker(&bytecode),
+            parse_with_zero_marker(&bytecode).experiment,
             ZeroMarkerExperiment {
                 marker_offsets: vec![],
                 additional_unsupported: vec![],
@@ -1744,7 +2610,7 @@ mod tests {
     fn zero_marker_experiment_records_unknowns_and_truncation() {
         let unknown_bytecode = [0x42, 0x00, 0x00, 0x70, 0x0F];
         assert_eq!(
-            parse_with_zero_marker(&unknown_bytecode),
+            parse_with_zero_marker(&unknown_bytecode).experiment,
             ZeroMarkerExperiment {
                 marker_offsets: vec![2],
                 additional_unsupported: vec![(3, 0x70)],
@@ -1756,7 +2622,7 @@ mod tests {
 
         let truncated_bytecode = [0x62, 0x00, 0x00, 0x5E, 0x01, 0x00, 0x62];
         assert_eq!(
-            parse_with_zero_marker(&truncated_bytecode),
+            parse_with_zero_marker(&truncated_bytecode).experiment,
             ZeroMarkerExperiment {
                 marker_offsets: vec![5],
                 additional_unsupported: vec![],
@@ -1765,5 +2631,45 @@ mod tests {
                 reached_end: false,
             }
         );
+    }
+
+    #[test]
+    fn semantic_checks_validate_references_and_model_supported_stack_effects() {
+        let bytecode = [0x42, 0x00, 0x61, 0x00, 0x00, 0x53, 0x00];
+        let expression = semantic_expression(&bytecode, 1, 1, Some(1));
+        let marker = parse_with_zero_marker(&bytecode);
+        let semantic = validate_semantics(&expression, &marker.instructions, &marker.experiment);
+
+        assert!(marker.experiment.reached_end);
+        assert_eq!(semantic.constant_references.valid, 1);
+        assert_eq!(semantic.sampler_references.valid, 1);
+        assert_eq!(semantic.output_references.valid, 1);
+        assert_eq!(semantic.unsupported_interpreter_count, 1);
+        assert_eq!(semantic.stack_underflow_count, 0);
+        assert_eq!(semantic.stack_overflow_count, 0);
+        assert_eq!(semantic.stack_final_depth, Some(1));
+    }
+
+    #[test]
+    fn semantic_checks_report_invalid_ranges_and_stack_underflow() {
+        let bytecode = [0x42, 0x02, 0x0C, 0x53, 0x03];
+        let expression = semantic_expression(&bytecode, 2, 0, Some(2));
+        let marker = parse_with_zero_marker(&bytecode);
+        let semantic = validate_semantics(&expression, &marker.instructions, &marker.experiment);
+
+        assert_eq!(semantic.constant_references.invalid, 1);
+        assert_eq!(semantic.output_references.invalid, 1);
+        assert_eq!(semantic.empty_stack_pop_count, 1);
+
+        let underflow_bytecode = [0x0C];
+        let underflow_expression = semantic_expression(&underflow_bytecode, 0, 0, Some(0));
+        let underflow_marker = parse_with_zero_marker(&underflow_bytecode);
+        let underflow = validate_semantics(
+            &underflow_expression,
+            &underflow_marker.instructions,
+            &underflow_marker.experiment,
+        );
+        assert_eq!(underflow.stack_underflow_count, 1);
+        assert!(!underflow.stack_tracking_complete);
     }
 }

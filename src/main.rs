@@ -100,6 +100,13 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    if args.diagnose_tfx_focus_resources {
+        let result = tfx_diagnostics::run_focused_resources();
+        tiger_pkg::finalize_package_manager();
+        result?;
+        return Ok(());
+    }
+
     let sdl_context = Rc::new(sdl3::init().expect("Failed to initialize SDL"));
     let video_subsystem = sdl_context
         .video()

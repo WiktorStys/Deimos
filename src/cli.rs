@@ -23,6 +23,10 @@ pub struct AppArgs {
     #[arg(long)]
     pub diagnose_tfx_expressions: bool,
 
+    /// Validate the known TFX samples and original crash scope without a full scan
+    #[arg(long)]
+    pub diagnose_tfx_focus_resources: bool,
+
     /// Maximum number of per-expression diagnostic rows
     #[arg(long, default_value_t = 128)]
     pub tfx_diagnostic_limit: usize,
