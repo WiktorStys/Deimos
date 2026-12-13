@@ -147,4 +147,6 @@ incremental = true
 codegen-units = 256
 
 [features]
+default = []
 tracy = ["profiling/profile-with-tracy", "dep:tracy-client"]
+tfx-zero-boundary-prototype = []
