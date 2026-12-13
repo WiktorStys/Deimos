@@ -49,6 +49,7 @@ pub(crate) fn opcode_diagnostics(
 
     Ok(OpcodeDiagnosticContext {
         resource_id,
+        source_tag,
         stage,
         format_metadata: format!(
             "package_version={:?}, platform={:?}, package_endian={:?}, \
@@ -379,10 +380,22 @@ fn extract_textures_and_samplers(
 ) -> anyhow::Result<()> {
     let mut last_sampler = None;
     let mut last_texture = None;
+    let mut offset = 0;
+    let mut recent_instruction_offsets = [0; 8];
+    let mut recent_instruction_count = 0;
 
-    let bytecode = OpcodeIterator::new(bytecode).with_diagnostics(diagnostics.clone());
+    let raw_bytecode = bytecode;
+    let bytecode = OpcodeIterator::new(raw_bytecode).with_diagnostics(diagnostics.clone());
     for op in bytecode {
         let (op, ptr) = op?;
+        let instruction_offset = offset;
+        offset += op.size();
+        if recent_instruction_count == recent_instruction_offsets.len() {
+            recent_instruction_offsets.copy_within(1.., 0);
+            recent_instruction_count -= 1;
+        }
+        recent_instruction_offsets[recent_instruction_count] = instruction_offset;
+        recent_instruction_count += 1;
 
         match op {
             Opcode::PushSamplerState => {
@@ -390,11 +403,11 @@ fn extract_textures_and_samplers(
                 let sampler = static_samplers
                     .get(index as usize)
                     .context("Invalid sampler index")?;
-                last_sampler = Some(sampler.sampler);
+                last_sampler = Some((sampler.sampler, index, instruction_offset));
             }
             Opcode::PopSamplerState => {
                 let slot = ptr[0] & 0x1F;
-                let sampler = last_sampler
+                let (sampler, _, _) = last_sampler
                     .take()
                     .context("Sampler state was not pushed")?;
                 samplers.push((slot as u32, sampler));
@@ -404,17 +417,69 @@ fn extract_textures_and_samplers(
                     .ok()
                     .context("Invalid extern index")?;
                 let offset = ptr[1] as u32 * 8;
-                last_texture = Some(TextureSource::Dynamic {
-                    extern_index: extern_id,
-                    offset,
-                });
+                last_texture = Some((
+                    TextureSource::Dynamic {
+                        extern_index: extern_id,
+                        offset,
+                    },
+                    ptr[0],
+                    ptr[1],
+                    instruction_offset,
+                ));
             }
             Opcode::PopTextureView => {
                 let slot = ptr[0] & 0x1F;
-                let texture = last_texture.take().context("Texture view was not pushed")?;
+                let (texture, _, _, _) =
+                    last_texture.take().context("Texture view was not pushed")?;
                 textures.push((slot as u32, texture));
             }
             _ => {
+                if last_sampler.is_some() || last_texture.is_some() {
+                    let following_end = offset.saturating_add(16).min(raw_bytecode.len());
+                    let following_bytes = raw_bytecode
+                        .get(offset..following_end)
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|byte| format!("{byte:02X}"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let instruction_sequence = recent_instruction_offsets
+                        [..recent_instruction_count]
+                        .iter()
+                        .filter_map(|offset| {
+                            let opcode = Opcode::try_from(*raw_bytecode.get(*offset)?).ok()?;
+                            let end = offset.saturating_add(opcode.size()).min(raw_bytecode.len());
+                            let bytes = raw_bytecode.get(*offset..end)?;
+                            let bytes = bytes
+                                .iter()
+                                .map(|byte| format!("{byte:02X}"))
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            Some(format!("{offset:04X}: {opcode:?} [{bytes}]"))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" | ");
+
+                    tracing::error!(
+                        resource_id = %diagnostics.resource_id,
+                        source_tag = %diagnostics.source_tag,
+                        stage = ?diagnostics.stage,
+                        bytecode_len = raw_bytecode.len(),
+                        instruction_offset,
+                        current_opcode = ?op,
+                        current_operands = ?ptr,
+                        pending_sampler_tag = ?last_sampler.as_ref().map(|(tag, _, _)| tag),
+                        pending_sampler_index = ?last_sampler.as_ref().map(|(_, index, _)| index),
+                        pending_sampler_offset = ?last_sampler.as_ref().map(|(_, _, offset)| offset),
+                        pending_texture_extern = ?last_texture.as_ref().map(|(_, extern_id, _, _)| extern_id),
+                        pending_texture_offset_operand = ?last_texture.as_ref().map(|(_, _, offset, _)| offset),
+                        pending_texture_instruction_offset = ?last_texture.as_ref().map(|(_, _, _, offset)| offset),
+                        instruction_sequence = %instruction_sequence,
+                        following_offset = offset,
+                        following_bytes = %following_bytes,
+                        "Sampler/texture was acquired but not assigned"
+                    );
+                }
                 anyhow::ensure!(
                     last_sampler.is_none() && last_texture.is_none(),
                     "Malformed bytecode. Sampler/texture was acquired but not assigned"

@@ -4,6 +4,7 @@ use bitflags::bitflags;
 use deimos_data::tfx::{ExternIndex, ShaderStage};
 use int_enum::IntEnum;
 use static_assertions::const_assert;
+use tiger_pkg::TagHash;
 
 #[repr(u8)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq, IntEnum)]
@@ -374,6 +375,7 @@ pub struct OpcodeIterator<'a> {
 #[derive(Clone)]
 pub struct OpcodeDiagnosticContext {
     pub resource_id: String,
+    pub source_tag: TagHash,
     pub stage: ShaderStage,
     pub format_metadata: String,
 }
