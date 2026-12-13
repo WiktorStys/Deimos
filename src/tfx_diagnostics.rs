@@ -12,6 +12,7 @@ const BYTE_WINDOW_RADIUS: usize = 8;
 const MAX_PARSE_ERROR_SAMPLES: usize = 8;
 const MAX_FOCUS_TRANSITIONS: usize = 12;
 const MAX_STAT_ROWS: usize = 20;
+const MAX_MARKER_OFFSETS_IN_LOG: usize = 32;
 const REPRESENTATIVE_PREVIOUS_OPCODES: [Opcode; 3] = [
     Opcode::PushSamplerState,
     Opcode::PushObjectChannelVector,
@@ -89,6 +90,7 @@ struct RepresentativeFailureSample {
     resource_id: String,
     tag: String,
     stage: String,
+    bytecode: Vec<u8>,
     bytecode_len: usize,
     failure_offset: usize,
     previous: InstructionSummary,
@@ -104,6 +106,22 @@ struct RelevantOperandMetadata {
     sampler_count: Option<usize>,
     reference_index: Option<u8>,
     reference_valid: Option<bool>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct StrictParseSummary {
+    first_unsupported: Option<(usize, u8)>,
+    truncated_instruction: Option<(usize, u8, usize, usize)>,
+    reached_end: bool,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ZeroMarkerExperiment {
+    marker_offsets: Vec<usize>,
+    additional_unsupported: Vec<(usize, u8)>,
+    truncated_instruction: Option<(usize, u8, usize, usize)>,
+    skipped_zero_bytes: usize,
+    reached_end: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -329,6 +347,7 @@ impl RepresentativeFailureSamples {
                 resource_id: resource_id.to_string(),
                 tag: tag.to_string(),
                 stage: stage.to_string(),
+                bytecode: bytecode.to_vec(),
                 bytecode_len: bytecode.len(),
                 failure_offset: *offset,
                 previous: previous.clone(),
@@ -350,6 +369,8 @@ impl RepresentativeFailureSamples {
                 continue;
             };
 
+            let strict = summarize_strict_parse(&sample.bytecode);
+            let marker_experiment = parse_with_zero_marker(&sample.bytecode);
             tracing::info!(
                 resource_id = %sample.resource_id,
                 tag = %sample.tag,
@@ -366,10 +387,86 @@ impl RepresentativeFailureSamples {
                 sampler_count = ?sample.operand_metadata.sampler_count,
                 reference_index = ?sample.operand_metadata.reference_index,
                 reference_valid = ?sample.operand_metadata.reference_valid,
+                strict_first_unsupported = ?strict.first_unsupported,
+                strict_truncated_instruction = ?strict.truncated_instruction,
+                strict_reached_end = strict.reached_end,
+                zero_marker_offsets = ?marker_experiment
+                    .marker_offsets
+                    .iter()
+                    .take(MAX_MARKER_OFFSETS_IN_LOG)
+                    .collect::<Vec<_>>(),
+                omitted_zero_marker_offsets = marker_experiment
+                    .marker_offsets
+                    .len()
+                    .saturating_sub(MAX_MARKER_OFFSETS_IN_LOG),
+                zero_marker_skipped_bytes = marker_experiment.skipped_zero_bytes,
+                marker_additional_unsupported_opcodes = ?marker_experiment.additional_unsupported,
+                marker_truncated_instruction = ?marker_experiment.truncated_instruction,
+                marker_reached_end = marker_experiment.reached_end,
                 "Representative real TFX expression failure"
             );
         }
     }
+}
+
+fn summarize_strict_parse(bytecode: &[u8]) -> StrictParseSummary {
+    match decode(bytecode).0 {
+        DecodeOutcome::Decoded => StrictParseSummary {
+            first_unsupported: None,
+            truncated_instruction: None,
+            reached_end: true,
+        },
+        DecodeOutcome::UnsupportedOpcode { opcode, offset, .. } => StrictParseSummary {
+            first_unsupported: Some((offset, opcode)),
+            truncated_instruction: None,
+            reached_end: false,
+        },
+        DecodeOutcome::TruncatedInstruction {
+            opcode,
+            offset,
+            expected_size,
+            available_size,
+            ..
+        } => StrictParseSummary {
+            first_unsupported: None,
+            truncated_instruction: Some((offset, opcode as u8, expected_size, available_size)),
+            reached_end: false,
+        },
+    }
+}
+
+fn parse_with_zero_marker(bytecode: &[u8]) -> ZeroMarkerExperiment {
+    let mut result = ZeroMarkerExperiment::default();
+    let mut offset = 0usize;
+
+    while offset < bytecode.len() {
+        let byte = bytecode[offset];
+        let Ok(opcode) = Opcode::try_from(byte) else {
+            if byte == 0 {
+                result.marker_offsets.push(offset);
+                result.skipped_zero_bytes += 1;
+                offset += 1;
+            } else {
+                result.additional_unsupported.push((offset, byte));
+                break;
+            }
+            continue;
+        };
+
+        let instruction_size = opcode.size();
+        let available_size = bytecode.len() - offset;
+        if instruction_size > available_size {
+            result.truncated_instruction = Some((offset, byte, instruction_size, available_size));
+            break;
+        }
+
+        offset += instruction_size;
+    }
+
+    result.reached_end = offset == bytecode.len()
+        && result.additional_unsupported.is_empty()
+        && result.truncated_instruction.is_none();
+    result
 }
 
 pub fn run(detail_limit: usize) -> anyhow::Result<()> {
@@ -1411,8 +1508,9 @@ fn format_instruction(instruction: Option<&InstructionSummary>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        CandidateParseOutcome, DecodeOutcome, RepresentativeFailureSamples, decode,
-        run_size_override_experiment,
+        CandidateParseOutcome, DecodeOutcome, RepresentativeFailureSamples, StrictParseSummary,
+        ZeroMarkerExperiment, decode, parse_with_zero_marker, run_size_override_experiment,
+        summarize_strict_parse,
     };
     use deimos_render::tfx::expression_vm::opcodes::Opcode;
 
@@ -1599,5 +1697,73 @@ mod tests {
         assert_eq!(sample.operand_metadata.constant_count, Some(8));
         assert_eq!(sample.operand_metadata.reference_index, Some(7));
         assert_eq!(sample.operand_metadata.reference_valid, Some(true));
+    }
+
+    #[test]
+    fn zero_marker_experiment_compares_strict_parse_and_continues() {
+        let bytecode = [0x61, 0x00, 0x00, 0x5A, 0x01, 0x31, 0x00];
+
+        assert_eq!(
+            summarize_strict_parse(&bytecode),
+            StrictParseSummary {
+                first_unsupported: Some((2, 0x00)),
+                truncated_instruction: None,
+                reached_end: false,
+            }
+        );
+        assert_eq!(
+            parse_with_zero_marker(&bytecode),
+            ZeroMarkerExperiment {
+                marker_offsets: vec![2, 6],
+                additional_unsupported: vec![],
+                truncated_instruction: None,
+                skipped_zero_bytes: 2,
+                reached_end: true,
+            }
+        );
+    }
+
+    #[test]
+    fn zero_marker_experiment_does_not_skip_zero_operands() {
+        let bytecode = [0x42, 0x00, 0x0F];
+
+        assert!(summarize_strict_parse(&bytecode).reached_end);
+        assert_eq!(
+            parse_with_zero_marker(&bytecode),
+            ZeroMarkerExperiment {
+                marker_offsets: vec![],
+                additional_unsupported: vec![],
+                truncated_instruction: None,
+                skipped_zero_bytes: 0,
+                reached_end: true,
+            }
+        );
+    }
+
+    #[test]
+    fn zero_marker_experiment_records_unknowns_and_truncation() {
+        let unknown_bytecode = [0x42, 0x00, 0x00, 0x70, 0x0F];
+        assert_eq!(
+            parse_with_zero_marker(&unknown_bytecode),
+            ZeroMarkerExperiment {
+                marker_offsets: vec![2],
+                additional_unsupported: vec![(3, 0x70)],
+                truncated_instruction: None,
+                skipped_zero_bytes: 1,
+                reached_end: false,
+            }
+        );
+
+        let truncated_bytecode = [0x62, 0x00, 0x00, 0x5E, 0x01, 0x00, 0x62];
+        assert_eq!(
+            parse_with_zero_marker(&truncated_bytecode),
+            ZeroMarkerExperiment {
+                marker_offsets: vec![5],
+                additional_unsupported: vec![],
+                truncated_instruction: Some((6, 0x62, 5, 1)),
+                skipped_zero_bytes: 1,
+                reached_end: false,
+            }
+        );
     }
 }
