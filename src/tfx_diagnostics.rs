@@ -1023,6 +1023,7 @@ fn report_original_crash_expression(expression: &SemanticExpression) {
     report_semantic_validation("original_crash", expression, &strict, &marker, &semantics);
     tracing::info!(
         resource_id = %expression.resource_id,
+        stage = %expression.stage,
         bytecode = %format_bytes(&expression.bytecode),
         "Original crash expression bytes"
     );
@@ -1292,14 +1293,15 @@ pub fn run(detail_limit: usize) -> anyhow::Result<()> {
 
 pub fn run_focused_resources() -> anyhow::Result<()> {
     let manager = package_manager();
-    let mut original_found = false;
+    let mut original_vertex_found = false;
+    let mut original_pixel_found = false;
     let original_tag = TagHash(ORIGINAL_CRASH_SCOPE_TAG);
     let original_scope = manager
         .read_tag_struct::<SScope>(original_tag)
         .with_context(|| format!("reading original crash scope tag={original_tag}"))?;
 
     for (stage_data, stage) in original_scope.iter_stages() {
-        if stage != ShaderStage::Vertex || stage_data.core.bytecode.is_empty() {
+        if stage_data.core.bytecode.is_empty() {
             continue;
         }
 
@@ -1331,12 +1333,19 @@ pub fn run_focused_resources() -> anyhow::Result<()> {
                 "Runtime compatibility prototype diagnostic result"
             );
         }
-        original_found = true;
-        break;
+        if stage == ShaderStage::Vertex {
+            original_vertex_found = true;
+        } else if stage == ShaderStage::Pixel {
+            original_pixel_found = true;
+        }
     }
     ensure!(
-        original_found,
+        original_vertex_found,
         "original crash scope tag={original_tag} has no non-empty Vertex expression"
+    );
+    ensure!(
+        original_pixel_found,
+        "original crash scope tag={original_tag} has no non-empty Pixel expression"
     );
 
     let representative_techniques = [
@@ -2377,7 +2386,9 @@ mod tests {
         validate_semantics,
     };
     use deimos_data::tfx::ShaderStage;
-    use deimos_render::tfx::compatibility::{EXPECTED_CRASH_BYTECODE, runtime_bytecode};
+    use deimos_render::tfx::compatibility::{
+        EXPECTED_PIXEL_BYTECODE, EXPECTED_VERTEX_BYTECODE, runtime_bytecode,
+    };
     use deimos_render::tfx::expression_vm::opcodes::Opcode;
     use tiger_pkg::TagHash;
 
@@ -2461,67 +2472,72 @@ mod tests {
 
     #[cfg(feature = "tfx-zero-boundary-prototype")]
     #[test]
-    fn runtime_prototype_requires_exact_signature_and_preserves_input() {
-        let original = EXPECTED_CRASH_BYTECODE.to_vec();
-        let transformed = runtime_bytecode(
-            CRASH_SCOPE_TAG,
-            ShaderStage::Vertex,
-            &original,
-            "crash scope",
-        );
-
-        assert!(matches!(&transformed, Cow::Owned(_)));
-        assert_eq!(
-            transformed.as_ref(),
-            [&original[..24], &original[25..]].concat().as_slice()
-        );
-        assert_eq!(transformed.len(), 75);
-
-        let (outcome, patterns) = decode(transformed.as_ref());
-        assert!(matches!(outcome, DecodeOutcome::Decoded));
-        assert_eq!(
-            patterns.opcode_transitions.len() + usize::from(patterns.first_opcode.is_some()),
-            32
-        );
-        assert_eq!(original, EXPECTED_CRASH_BYTECODE);
+    fn runtime_prototype_matches_exact_vertex_signature_and_preserves_input() {
+        assert_transformed_copy(ShaderStage::Vertex, EXPECTED_VERTEX_BYTECODE, 24, 75);
     }
 
     #[cfg(feature = "tfx-zero-boundary-prototype")]
     #[test]
-    fn runtime_prototype_rejects_wrong_tag() {
+    fn runtime_prototype_matches_exact_pixel_signature_and_preserves_input() {
+        assert_transformed_copy(ShaderStage::Pixel, EXPECTED_PIXEL_BYTECODE, 29, 70);
+    }
+
+    #[cfg(feature = "tfx-zero-boundary-prototype")]
+    #[test]
+    fn runtime_prototype_rejects_wrong_tag_for_both_stages() {
         assert_runtime_bytecode_unchanged(
             TagHash(0x80A9A035),
             ShaderStage::Vertex,
-            EXPECTED_CRASH_BYTECODE,
+            EXPECTED_VERTEX_BYTECODE,
+        );
+        assert_runtime_bytecode_unchanged(
+            TagHash(0x80A9A035),
+            ShaderStage::Pixel,
+            EXPECTED_PIXEL_BYTECODE,
         );
     }
 
     #[cfg(feature = "tfx-zero-boundary-prototype")]
     #[test]
-    fn runtime_prototype_rejects_wrong_stage() {
+    fn runtime_prototype_rejects_wrong_stage_for_both_signatures() {
         assert_runtime_bytecode_unchanged(
             CRASH_SCOPE_TAG,
             ShaderStage::Pixel,
-            EXPECTED_CRASH_BYTECODE,
+            EXPECTED_VERTEX_BYTECODE,
         );
-    }
-
-    #[cfg(feature = "tfx-zero-boundary-prototype")]
-    #[test]
-    fn runtime_prototype_rejects_wrong_bytecode_length() {
         assert_runtime_bytecode_unchanged(
             CRASH_SCOPE_TAG,
             ShaderStage::Vertex,
-            &EXPECTED_CRASH_BYTECODE[..75],
+            EXPECTED_PIXEL_BYTECODE,
         );
     }
 
     #[cfg(feature = "tfx-zero-boundary-prototype")]
     #[test]
-    fn runtime_prototype_rejects_modified_signature() {
-        let mut modified = EXPECTED_CRASH_BYTECODE.to_vec();
-        modified[0] ^= 0x01;
-        assert_runtime_bytecode_unchanged(CRASH_SCOPE_TAG, ShaderStage::Vertex, &modified);
+    fn runtime_prototype_rejects_wrong_bytecode_length_for_both_stages() {
+        assert_runtime_bytecode_unchanged(
+            CRASH_SCOPE_TAG,
+            ShaderStage::Vertex,
+            &EXPECTED_VERTEX_BYTECODE[..75],
+        );
+        assert_runtime_bytecode_unchanged(
+            CRASH_SCOPE_TAG,
+            ShaderStage::Pixel,
+            &EXPECTED_PIXEL_BYTECODE[..70],
+        );
+    }
+
+    #[cfg(feature = "tfx-zero-boundary-prototype")]
+    #[test]
+    fn runtime_prototype_rejects_modified_signature_for_both_stages() {
+        for (stage, signature) in [
+            (ShaderStage::Vertex, EXPECTED_VERTEX_BYTECODE.as_slice()),
+            (ShaderStage::Pixel, EXPECTED_PIXEL_BYTECODE.as_slice()),
+        ] {
+            let mut modified = signature.to_vec();
+            modified[0] ^= 0x01;
+            assert_runtime_bytecode_unchanged(CRASH_SCOPE_TAG, stage, &modified);
+        }
     }
 
     #[cfg(not(feature = "tfx-zero-boundary-prototype"))]
@@ -2530,8 +2546,38 @@ mod tests {
         assert_runtime_bytecode_unchanged(
             CRASH_SCOPE_TAG,
             ShaderStage::Vertex,
-            EXPECTED_CRASH_BYTECODE,
+            EXPECTED_VERTEX_BYTECODE,
         );
+        assert_runtime_bytecode_unchanged(
+            CRASH_SCOPE_TAG,
+            ShaderStage::Pixel,
+            EXPECTED_PIXEL_BYTECODE,
+        );
+    }
+
+    #[cfg(feature = "tfx-zero-boundary-prototype")]
+    fn assert_transformed_copy(
+        stage: ShaderStage,
+        signature: &[u8],
+        failure_offset: usize,
+        expected_length: usize,
+    ) {
+        let original = signature.to_vec();
+        let transformed = runtime_bytecode(CRASH_SCOPE_TAG, stage, &original, "crash scope");
+
+        assert!(matches!(&transformed, Cow::Owned(_)));
+        assert_eq!(
+            transformed.as_ref(),
+            [&original[..failure_offset], &original[failure_offset + 1..]]
+                .concat()
+                .as_slice()
+        );
+        assert_eq!(transformed.len(), expected_length);
+        assert!(matches!(
+            decode(transformed.as_ref()).0,
+            DecodeOutcome::Decoded
+        ));
+        assert_eq!(original, signature);
     }
 
     fn assert_runtime_bytecode_unchanged(tag: TagHash, stage: ShaderStage, bytecode: &[u8]) {

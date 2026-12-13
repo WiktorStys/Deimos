@@ -8,17 +8,20 @@ use super::expression_vm::opcodes::OpcodeIterator;
 
 #[cfg(feature = "tfx-zero-boundary-prototype")]
 const CRASH_SCOPE_TAG: u32 = 0x80A9A034;
-#[cfg(feature = "tfx-zero-boundary-prototype")]
-const CRASH_STAGE: ShaderStage = ShaderStage::Vertex;
-#[cfg(feature = "tfx-zero-boundary-prototype")]
-const CRASH_FAILURE_OFFSET: usize = 24;
 
-pub const EXPECTED_CRASH_BYTECODE: &[u8; 76] = &[
+pub const EXPECTED_VERTEX_BYTECODE: &[u8; 76] = &[
     0x4C, 0x02, 0x1A, 0x55, 0x00, 0x4C, 0x02, 0x0E, 0x55, 0x04, 0x4C, 0x02, 0x12, 0x55, 0x08, 0x4A,
     0x02, 0x00, 0x4A, 0x02, 0x01, 0x0C, 0x42, 0x00, 0x00, 0x4A, 0x02, 0x00, 0x4A, 0x02, 0x01, 0x0C,
     0x04, 0x0D, 0x53, 0x0C, 0x4B, 0x02, 0x01, 0x53, 0x0D, 0x4B, 0x02, 0x02, 0x53, 0x0E, 0x4B, 0x02,
     0x03, 0x53, 0x0F, 0x4C, 0x02, 0x0A, 0x55, 0x10, 0x4B, 0x02, 0x04, 0x53, 0x14, 0x4B, 0x02, 0x05,
     0x53, 0x15, 0x4B, 0x02, 0x46, 0x53, 0x16, 0x4C, 0x02, 0x3E, 0x55, 0x17,
+];
+pub const EXPECTED_PIXEL_BYTECODE: &[u8; 71] = &[
+    0x4C, 0x02, 0x1A, 0x55, 0x00, 0x4C, 0x02, 0x0E, 0x55, 0x04, 0x4C, 0x02, 0x12, 0x55, 0x08, 0x4C,
+    0x02, 0x26, 0x55, 0x0C, 0x4A, 0x02, 0x00, 0x4A, 0x02, 0x01, 0x0C, 0x42, 0x00, 0x00, 0x4A, 0x02,
+    0x00, 0x4A, 0x02, 0x01, 0x0C, 0x04, 0x0D, 0x53, 0x10, 0x4B, 0x02, 0x01, 0x53, 0x11, 0x4B, 0x02,
+    0x02, 0x53, 0x12, 0x4B, 0x02, 0x03, 0x53, 0x13, 0x4C, 0x02, 0x3E, 0x55, 0x14, 0x4C, 0x02, 0x42,
+    0x55, 0x18, 0x4B, 0x02, 0x46, 0x53, 0x1C,
 ];
 
 pub fn runtime_bytecode<'a>(
@@ -82,26 +85,29 @@ fn transform_exact_crash_expression(
     stage: ShaderStage,
     original: &[u8],
 ) -> PrototypeResult {
-    if source_tag.0 != CRASH_SCOPE_TAG || stage != CRASH_STAGE {
+    if source_tag.0 != CRASH_SCOPE_TAG {
         return PrototypeResult::NotTarget;
     }
-    if original.len() != EXPECTED_CRASH_BYTECODE.len() {
+    let (expected, failure_offset) = match stage {
+        ShaderStage::Vertex => (EXPECTED_VERTEX_BYTECODE.as_slice(), 24),
+        ShaderStage::Pixel => (EXPECTED_PIXEL_BYTECODE.as_slice(), 29),
+        _ => return PrototypeResult::NotTarget,
+    };
+    if original.len() != expected.len() {
         return PrototypeResult::Rejected("unexpected bytecode length");
     }
-    if original != EXPECTED_CRASH_BYTECODE {
+    if original != expected {
         return PrototypeResult::Rejected("bytecode signature mismatch");
     }
-    if !matches!(
-        strict_instruction_count(original),
-        Err(CRASH_FAILURE_OFFSET)
-    ) || original.get(CRASH_FAILURE_OFFSET) != Some(&0)
+    if !matches!(strict_instruction_count(original), Err(offset) if offset == failure_offset)
+        || original.get(failure_offset) != Some(&0)
     {
-        return PrototypeResult::Rejected("strict failure did not match 0x00 at offset 24");
+        return PrototypeResult::Rejected("strict failure did not match the expected zero offset");
     }
 
     let mut transformed = Vec::with_capacity(original.len() - 1);
-    transformed.extend_from_slice(&original[..CRASH_FAILURE_OFFSET]);
-    transformed.extend_from_slice(&original[CRASH_FAILURE_OFFSET + 1..]);
+    transformed.extend_from_slice(&original[..failure_offset]);
+    transformed.extend_from_slice(&original[failure_offset + 1..]);
 
     match strict_instruction_count(&transformed) {
         Ok(instruction_count) => PrototypeResult::Applied {
